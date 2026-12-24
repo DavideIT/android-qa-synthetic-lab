@@ -59,7 +59,11 @@ test "$("${A[@]}" shell uname -m | tr -d '\r')" = aarch64
 boot_id="$("${A[@]}" shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')"
 [[ "$boot_id" =~ ^[0-9a-f-]{36}$ ]]
 pkg=org.synthetic.inputclock
-for case_id in 0 1 2 3; do
+# First, one buffered control for case0. Report its actual strict result independently;
+# then four unbuffered candidate cases in the same boot. No retry or gate relaxation.
+for case_spec in buffered:0 unbuffered:0 unbuffered:1 unbuffered:2 unbuffered:3; do
+  receiver_mode="${case_spec%:*}"; case_id="${case_spec#*:}"
+  case_key="$receiver_mode-$case_id"
   test "$("${A[@]}" shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')" = "$boot_id"
   if "${A[@]}" shell pm path "$pkg" | grep -q '^package:'; then
     "${A[@]}" uninstall "$pkg" | grep -Fx Success
@@ -74,20 +78,30 @@ for case_id in 0 1 2 3; do
   start_ns="$(date +%s%N)"
   # Collect owned relative receiver diagnostics even when instrumentation rejects the gesture.
   instrument_rc=0
-  timeout 35 "${A[@]}" shell am instrument -w -e case_id "$case_id" "$pkg/.ProbeInstrumentation" | tee "$tmp/instrumentation-$case_id.txt" || instrument_rc=$?
-  "${A[@]}" logcat -d -s SyntheticInputClock:I '*:S' > "$tmp/motion-$case_id.log"
-  python3 "$here/verify.py" "$tmp/motion-$case_id.log" "$case_id"
-  test "$instrument_rc" = 0
-  grep -Fq 'SYNTHETIC_GESTURE_INJECTED' "$tmp/instrumentation-$case_id.txt"
-  grep -Eq '^INSTRUMENTATION_CODE: -1[[:space:]]*$' "$tmp/instrumentation-$case_id.txt"
+  timeout 35 "${A[@]}" shell am instrument -w -e case_id "$case_id" -e receiver_mode "$receiver_mode" "$pkg/.ProbeInstrumentation" | tee "$tmp/instrumentation-$case_key.txt" || instrument_rc=$?
+  "${A[@]}" logcat -d -s SyntheticInputClock:I '*:S' > "$tmp/motion-$case_key.log"
+  verify_rc=0
+  python3 "$here/verify.py" "$tmp/motion-$case_key.log" "$case_id" "$receiver_mode" || verify_rc=$?
+  instrumentation_success=false
+  if test "$instrument_rc" = 0 && grep -Fq 'SYNTHETIC_GESTURE_INJECTED' "$tmp/instrumentation-$case_key.txt" && grep -Eq '^INSTRUMENTATION_CODE: -1[[:space:]]*$' "$tmp/instrumentation-$case_key.txt"; then instrumentation_success=true; fi
+  strict_pass=false
+  if test "$verify_rc" = 0 && test "$instrumentation_success" = true; then strict_pass=true; fi
   end_ns="$(date +%s%N)"
-  echo "SYNTHETIC_CASE_DONE case=$case_id elapsed_ms=$(( (end_ns-start_ns)/1000000 ))"
+  echo "SYNTHETIC_CASE_DONE mode=$receiver_mode case=$case_id strict_pass=$strict_pass instrumentation_success=$instrumentation_success verify_rc=$verify_rc elapsed_ms=$(( (end_ns-start_ns)/1000000 ))"
   "${A[@]}" shell am force-stop "$pkg"
   "${A[@]}" uninstall "$pkg" | grep -Fx Success
   ! "${A[@]}" shell pm path "$pkg" | grep -q '^package:'
   test "$("${A[@]}" shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')" = "$boot_id"
+  if test "$receiver_mode" = buffered; then
+    # Control verdict remains separate; it must really run, not be skipped.
+    test "$instrumentation_success" = true
+    test "$verify_rc" = 0 || test "$verify_rc" = 2
+    echo "SYNTHETIC_BUFFERED_CONTROL strict_pass=$strict_pass"
+  else
+    test "$strict_pass" = true || { echo STOP_UNBUFFERED_CASE_STRICT_FAILURE; exit 2; }
+  fi
 done
-echo SYNTHETIC_FOUR_CASES_ONE_BOOT_PASS
+echo SYNTHETIC_UNBUFFERED_FOUR_CASES_ONE_BOOT_PASS
 adb disconnect "$host:5555"
 adb kill-server
 timeout 15 docker stop -t 10 "$container" >/dev/null
