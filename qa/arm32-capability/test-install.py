@@ -5,10 +5,14 @@ TEXT='Synthetic scoped package license.\n';SHA1=hashlib.sha1(TEXT.encode()).hexd
 class Tests(unittest.TestCase):
  def setUp(self):
   self.t=tempfile.TemporaryDirectory();self.addCleanup(self.t.cleanup);self.root=pathlib.Path(self.t.name);self.sdk=self.root/'sdk';self.temp=self.root/'temp';self.sdk.mkdir();self.temp.mkdir();self.p1=patch.object(i.p,'SHA1',SHA1);self.p2=patch.object(i.p,'SHA256',SHA256);self.p3=patch.object(i.p,'LAYOUT_SHA256',hashlib.sha256(i.p.layout_normalized(TEXT).encode()).hexdigest());self.p1.start();self.p2.start();self.p3.start();self.addCleanup(self.p1.stop);self.addCleanup(self.p2.stop);self.addCleanup(self.p3.stop)
- def mock(self,wrong=False,missing=False,other=False):
+ def mock(self,wrong=False,missing=False,other=False,body=TEXT,receipt=None,no_receipt=False,extra_license=False):
   data=b'archive synthetic!';pin={'package.zip':(len(data),hashlib.sha1(data).hexdigest())};path=self.temp/'package.zip';manager=self.root/'mock-sdkmanager'
-  prompt='License '+('unrelated' if other else i.p.LICENSE)+':\n---------------------------------------\n'+TEXT+'\n---------------------------------------\nAccept? (y/N): '
-  code='#!/usr/bin/env python3\nimport sys,time\nfrom pathlib import Path\nassert sys.argv[2:]==["--channel=0","--install","emulator","system-images;android-30;google_apis;x86_64"]\nprint('+repr(prompt)+',end="",flush=True)\nassert input()=="y"\nroot=Path('+repr(str(self.sdk))+')\n(root/"licenses").mkdir();(root/"licenses/android-sdk-license").write_text('+repr(SHA1+'\n')+')\n'
+  prompt='License '+('unrelated' if other else i.p.LICENSE)+':\n---------------------------------------\n'+body+'\n---------------------------------------\nAccept? (y/N): '
+  code='#!/usr/bin/env python3\nimport sys,time\nfrom pathlib import Path\nassert sys.argv[2:]==["--channel=0","--install","emulator","system-images;android-30;google_apis;x86_64"]\nprint('+repr(prompt)+',end="",flush=True)\nassert input()=="y"\nroot=Path('+repr(str(self.sdk))+')\n'
+  if not no_receipt:
+   marker=b'\n'+hashlib.sha1(body.encode()).hexdigest().encode() if receipt is None else receipt
+   code+='(root/"licenses").mkdir();(root/"licenses/android-sdk-license").write_bytes('+repr(marker)+')\n'
+  if extra_license:code+='(root/"licenses/unrelated-license").write_bytes(b"other")\n'
   if not missing:
    code+='p=Path('+repr(str(path))+');p.write_bytes('+repr(b'X'+data[1:] if wrong else data)+');time.sleep(.6);p.unlink()\n'
   manager.write_text(code);manager.chmod(0o700);return lambda:i.run_install(manager,self.sdk,self.temp,timeout=4,pins=pin)
@@ -51,7 +55,23 @@ class Tests(unittest.TestCase):
   m=i.Prompt();s=('License android-sdk-license:\n'+'-'*39+'\nSynthetic   scoped\npackage\tlicense.\n'+'-'*39+'\nAccept? (y/N): ').encode();self.assertEqual(m.decision(s),b'y\n');self.assertTrue(m.accepted)
  def test_scoped_layout_adversarial(self):
   for body in ('Synthetic scoped license.','Synthetic scoped package license!','Synthetic package scoped license.','Synthetic scoped package\u00a0license.','Synthetic scoped package\u200b license.','Synthetic scoped package license. extra','Synthetic scoped package\x1b[31m license.'):
-   m=i.Prompt();s=('License android-sdk-license:\n'+'-'*39+'\n'+body+'\n'+'-'*39+'\nAccept? (y/N): ').encode();self.assertRaisesRegex(i.p.Stop,'DIGEST_MISMATCH',m.decision,s);self.assertFalse(m.accepted)
+   m=i.Prompt();s=('License android-sdk-license:\n'+'-'*39+'\n'+body+'\n'+'-'*39+'\nAccept? (y/N): ').encode();self.assertRaisesRegex(i.p.Stop,'DIGEST_MISMATCH|UNEXPECTED_CONTROL',m.decision,s);self.assertFalse(m.accepted)
  def test_scoped_exact_id_even_rewrapped(self):
   m=i.Prompt();s=('License android-sdk-preview-license:\n'+'-'*39+'\nSynthetic   scoped\npackage\tlicense.\n'+'-'*39+'\nAccept? (y/N): ').encode();self.assertRaisesRegex(i.p.Stop,'UNRELATED_PACKAGE_LICENSE',m.decision,s);self.assertFalse(m.accepted)
+ def test_scoped_exact_receipt_preserves_body_newlines(self):
+  body='\nSynthetic   scoped\r\npackage\tlicense.\n\n';p=i.Prompt();s=('License android-sdk-license:\n'+'-'*39+'\n'+body+'\n'+'-'*39+'\nAccept? (y/N): ').encode();self.assertEqual(p.decision(s),b'y\n');self.assertEqual(p.expected_receipt_sha1,hashlib.sha1(body.encode()).hexdigest());self.assertNotEqual(p.expected_receipt_sha1,SHA1)
+ def test_manager_correct_rewrapped_exact_receipt(self):
+  body='\nSynthetic   scoped\npackage\tlicense.\n\n';self.assertIn('package.zip',self.mock(body=body)())
+ def test_manager_wrong_receipt_denied(self):
+  with self.assertRaisesRegex(i.p.Stop,'MANAGER_RECEIPT_MISMATCH'):self.mock(receipt=b'\n'+b'0'*40)()
+ def test_manager_missing_receipt_denied(self):
+  with self.assertRaisesRegex(i.p.Stop,'MANAGER_RECEIPT_MISMATCH'):self.mock(no_receipt=True)()
+ def test_manager_extra_license_denied(self):
+  with self.assertRaisesRegex(i.p.Stop,'MANAGER_RECEIPT_MISMATCH'):self.mock(extra_license=True)()
+ def test_manager_extra_hash_duplicate_and_layout_denied(self):
+  for wrong in (b'\n'+SHA1.encode()+b'\n'+b'0'*40,b'\n'+SHA1.encode()+b'\n'+SHA1.encode(),SHA1.encode()+b'\n',b''):
+   with self.assertRaisesRegex(i.p.Stop,'MANAGER_RECEIPT_MISMATCH'):i.verify_scoped_license_change({}, {i.p.LICENSE:wrong}, SHA1)
+ def test_scoped_wrong_boundary_and_invalid_utf8_denied(self):
+  for body in (b'License android-sdk-license:\n----------\n'+TEXT.encode()+b'\n----------\nAccept? (y/N): ',b'License android-sdk-license:\n'+b'-'*39+b'\n'+TEXT.encode()+b'\xff\n'+b'-'*39+b'\nAccept? (y/N): '):
+   m=i.Prompt();self.assertRaises(i.p.Stop,m.decision,body);self.assertFalse(m.accepted);self.assertIsNone(m.expected_receipt_sha1)
 if __name__=='__main__':unittest.main()

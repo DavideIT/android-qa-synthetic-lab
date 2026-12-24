@@ -9,8 +9,14 @@ from pathlib import Path
 spec=importlib.util.spec_from_file_location('license_pin',Path(__file__).with_name('accept-sdk-license.py'));p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
 PACKAGES=('emulator','system-images;android-30;google_apis;x86_64')
 ARCHIVES={entry[3]:(entry[4],entry[5]) for entry in p.METADATA}
-HEADER=re.compile(r'(?m)^License ([a-z0-9._-]+):[ \t]*$')
-ACCEPT=re.compile(r'Accept\? \(y/N\):\s*$')
+# Android SDK cmdline-tools 24.0 SdkManagerCli.printLicense prints the
+# exact License.getValue() with println and 39-hyphen separator lines.
+# Parse the raw Linux console bytes, never strip or rewrap the license body
+# used for the manager receipt hash. Only canonical word matching (in p)
+# tolerates ASCII layout differences when authorizing the pinned terms.
+HEADER=re.compile(rb'(?m)(?:^|(?<=\r))License ([a-z0-9._-]+):[ \t]*(?=\n)')
+ACCEPT=re.compile(rb'Accept\? \(y/N\):[ \t\r\n]*$')
+BOUNDARY=b'\n'+b'-'*39+b'\n'
 
 def verify_dependencies(doc,entry):
  p.verify_metadata(doc,entry);_,pkg,rev,*_=entry
@@ -25,15 +31,38 @@ def verify_dependencies(doc,entry):
  raise p.Stop('PACKAGE_DEPENDENCY_PIN_NOT_FOUND')
 
 class Prompt:
- def __init__(self):self.accepted=False
+ def __init__(self):self.accepted=False;self.expected_receipt_sha1=None
  def decision(self,buf):
-  s=buf.decode('utf-8','replace').replace('\r\n','\n').replace('\r','\n');m=ACCEPT.search(s)
+  m=ACCEPT.search(buf)
   if not m:return None
-  headers=list(HEADER.finditer(s[:m.start()]));p.need(len(headers)==1,'PACKAGE_LICENSE_PROMPT_ID_AMBIGUOUS')
-  h=headers[0];p.need(h.group(1)==p.LICENSE,'UNRELATED_PACKAGE_LICENSE_REFUSED');p.need(not self.accepted,'PACKAGE_LICENSE_REPEATED')
-  lines=s[h.end():m.start()].strip(' \t\r\n').split('\n');p.need(len(lines)>=3 and p.SEP.fullmatch(lines[0]) and p.SEP.fullmatch(lines[-1]),'PACKAGE_LICENSE_BOUNDARY_MISMATCH')
-  p.need(p.prompt_text_matches('\n'.join(lines[1:-1]).strip(' \t\r\n')),'PACKAGE_LICENSE_PROMPT_DIGEST_MISMATCH')
+  headers=list(HEADER.finditer(buf[:m.start()]));p.need(len(headers)==1,'PACKAGE_LICENSE_PROMPT_ID_AMBIGUOUS')
+  h=headers[0];p.need(h.group(1).decode('ascii')==p.LICENSE,'UNRELATED_PACKAGE_LICENSE_REFUSED');p.need(not self.accepted,'PACKAGE_LICENSE_REPEATED')
+  section=buf[h.end():m.start()]
+  p.need(section.startswith(BOUNDARY) and section.endswith(BOUNDARY) and len(section)>2*len(BOUNDARY),'PACKAGE_LICENSE_BOUNDARY_MISMATCH')
+  # The trailing LF before the closing separator is println's delimiter,
+  # not part of getValue(). Preserve all other bytes including final LF(s).
+  body=section[len(BOUNDARY):-len(BOUNDARY)]
+  try:text=body.decode('utf-8','strict')
+  except UnicodeDecodeError:raise p.Stop('PACKAGE_LICENSE_INVALID_UTF8')
+  p.need(all(ord(ch)>=32 or ch in '\r\n\t' for ch in text),'PACKAGE_LICENSE_UNEXPECTED_CONTROL')
+  p.need(p.prompt_text_matches(text.strip(' \t\r\n')),'PACKAGE_LICENSE_PROMPT_DIGEST_MISMATCH')
+  self.expected_receipt_sha1=hashlib.sha1(body).hexdigest()
+  print(json.dumps({'manager_prompt_exact_raw_sha1':self.expected_receipt_sha1,'manager_prompt_exact_raw_bytes':len(body),'pinned_terms_verified':True}),flush=True)
   self.accepted=True;return b'y\n'
+
+def verify_scoped_license_change(before,after,expected):
+ # SDK License.setAccepted uses APPEND/CREATE with String.format("%n%s", hash).
+ # An empty isolated SDK on Linux must contain precisely its one marker.
+ # Never write that marker ourselves; any absent or unrelated marker fails.
+ p.need(not before,'ISOLATED_SDK_LICENSES_NOT_EMPTY')
+ p.need(isinstance(expected,str) and re.fullmatch(r'[0-9a-f]{40}',expected),'SDK_LICENSE_PROMPT_HASH_ABSENT')
+ expected_file=b'\n'+expected.encode('ascii')
+ observed=after.get(p.LICENSE,b'')
+ if after!={p.LICENSE:expected_file}:
+  print(json.dumps({'expected_manager_prompt_sha1':expected,'observed_target_sha1_lines':[line.decode('ascii') for line in observed.splitlines() if re.fullmatch(rb'[0-9a-f]{40}',line)],'license_file_count':len(after),'target_present':p.LICENSE in after,'target_bytes':len(observed)}),flush=True)
+  raise p.Stop('SDK_LICENSE_MANAGER_RECEIPT_MISMATCH')
+ print(json.dumps({'manager_written_exact_prompt_sha1_verified':expected,'only_target_license_file':True}),flush=True)
+ return True
 
 class ArchiveWatch:
  def __init__(self,roots,pins=ARCHIVES):self.roots=roots;self.pins=pins;self.fds={};self.inodes={}
@@ -92,7 +121,7 @@ def run_install(manager,sdk,temp,timeout=500,pins=ARCHIVES):
    if answer is not None:proc.stdin.write(answer);proc.stdin.flush();buf=b''
   rc=proc.wait(timeout=max(1,int(deadline-time.monotonic())));watcher.scan()
   p.need(rc==0 and prompt.accepted,'SDK_PACKAGE_OR_LICENSE_NOT_CONFIRMED')
-  p.verify_license_change(before,p.snapshot(sdk));return watcher.verify()
+  verify_scoped_license_change(before,p.snapshot(sdk),prompt.expected_receipt_sha1);return watcher.verify()
  finally:
   sel.close();watcher.close()
   if proc.poll() is None:
