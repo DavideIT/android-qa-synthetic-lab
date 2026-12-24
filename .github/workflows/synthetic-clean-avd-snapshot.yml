@@ -1,0 +1,56 @@
+# Separate generic-only synthetic lab; manually dispatched after independent capability review.
+name: Synthetic clean AVD queue benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      qualified:
+        description: Exact SDK and runtime capability independently qualified; reviewed synthetic lab only
+        type: boolean
+        required: true
+        default: false
+      cases:
+        description: Bounded paired case count (2 pilot or 5 only with enough budget)
+        type: choice
+        required: true
+        options: ['2', '5']
+        default: '2'
+      order:
+        description: Arm order
+        type: choice
+        required: true
+        options: ['cold-first', 'warm-first']
+        default: 'cold-first'
+permissions: {}
+concurrency:
+  group: synthetic-clean-avd-queue-bench
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.event.repository.private == false && inputs.qualified
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Record setup start and fetch only generic source at exact public revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'LAB_JOB_START_EPOCH=%s\n' "$(date +%s)" >> "$GITHUB_ENV"
+          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c credential.helper= fetch --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/qa/avd-clean-queue/' '/qa/arm32-capability/install-sdk-packages.py' '/qa/arm32-capability/accept-sdk-license.py'
+          git -c credential.helper= checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Compare exact synthetic APK queue in isolated cold and clean-snapshot arms
+        shell: bash
+        env:
+          LAB_CASES: ${{ inputs.cases }}
+          LAB_ORDER: ${{ inputs.order }}
+        run: |
+          set -euo pipefail
+          bash qa/avd-clean-queue/run-lab.sh "$LAB_CASES" "$LAB_ORDER" reviewed-qualified-synthetic-lab
