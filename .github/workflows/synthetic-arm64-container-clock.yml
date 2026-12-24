@@ -1,0 +1,73 @@
+name: Synthetic ARM64 container input clock only
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: synthetic-arm64-container-input-clock
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      fixture_b64: ${{ steps.fixture.outputs.fixture_b64 }}
+      fixture_sha: ${{ steps.fixture.outputs.fixture_sha }}
+    steps:
+      - name: Fetch standalone public synthetic fixture, no auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c credential.helper= fetch --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/qa/arm64-input-clock/'
+          git -c credential.helper= checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Compile synthetic fixture on preinstalled official SDK
+        id: fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_ARCH" = X64
+          export SYNTHETIC_BUILD_TOOLS="${ANDROID_HOME:?}/build-tools/36.0.0" SYNTHETIC_ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          tmp="$(mktemp -d "$RUNNER_TEMP/synthetic-build.XXXXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          (cd qa/arm64-input-clock && python3 -B -m unittest -v test_verify test_verify_payload)
+          bash qa/arm64-input-clock/build.sh "$tmp"
+          test "$(stat -c%s "$tmp/probe.apk")" -lt 30000
+          echo "fixture_b64=$(base64 -w0 "$tmp/probe.apk")" >> "$GITHUB_OUTPUT"
+          echo "fixture_sha=$(sha256sum "$tmp/probe.apk" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+  synthetic:
+    needs: build
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Fetch standalone public synthetic fixture, no auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c credential.helper= fetch --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/qa/arm64-input-clock/'
+          git -c credential.helper= checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Run pinned synthetic ARM64 Android container clock
+        shell: bash
+        env:
+          FIXTURE_BASE64: ${{ needs.build.outputs.fixture_b64 }}
+          FIXTURE_SHA256: ${{ needs.build.outputs.fixture_sha }}
+        run: bash qa/arm64-input-clock/run-container.sh

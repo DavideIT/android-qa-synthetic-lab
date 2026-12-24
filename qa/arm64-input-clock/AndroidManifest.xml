@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.synthetic.inputclock" android:versionCode="1" android:versionName="1">
+ <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34"/>
+ <application android:label="Synthetic Input Clock" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" android:allowBackup="false" android:usesCleartextTraffic="false">
+  <activity android:name=".ProbeActivity" android:exported="true" android:screenOrientation="portrait"/>
+ </application>
+ <instrumentation android:name=".ProbeInstrumentation" android:targetPackage="org.synthetic.inputclock"/>
+</manifest>
