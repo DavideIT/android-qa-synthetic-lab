@@ -1,5 +1,5 @@
 import unittest
-from verify import verify
+from verify import verify,assess
 def fixture():
     lines=['START 1000']
     for i in range(14):
@@ -32,5 +32,29 @@ class Verify(unittest.TestCase):
         for i in range(14):l[2+2*i]=l[2+2*i].replace(f' {200+i*12} {650-i*20} ',f' {300+i*12} {770-i*20} ')
         l[-1]='I SyntheticInputClock: CASE 3'
         self.assertEqual(verify('\n'.join(l),3)['case_id'],3)
+    def test_failed_receiver_samples_reported(self):
+        l=fixture();l[2]=l[2].replace('1003','1051')
+        r=assess('\n'.join(l))
+        self.assertFalse(r['strict_pass']);self.assertEqual(len(r['sample_diagnostics']),14)
+        self.assertEqual(r['sample_diagnostics'][0]['receiver_delivery_lag_ms'],51)
+        self.assertEqual(r['sample_diagnostics'][0]['event_schedule_lag_ms'],0)
+        self.assertFalse(r['physical_output_clock_proven'])
+    def test_failed_schedule_samples_reported(self):
+        l=fixture();l[1]=l[1].replace('1000','1051');l[2]=l[2].replace('0 1000 1003','0 1051 1054')
+        r=assess('\n'.join(l));self.assertFalse(r['strict_pass'])
+        self.assertEqual(r['sample_diagnostics'][0]['event_schedule_lag_ms'],51)
+        self.assertEqual(r['sample_diagnostics'][0]['receiver_delivery_lag_ms'],3)
+    def test_missing_event_diagnostics_bound(self):
+        l=fixture();del l[2];r=assess('\n'.join(l))
+        self.assertFalse(r['strict_pass']);self.assertEqual(len(r['sample_diagnostics']),14)
+        self.assertFalse(r['sample_diagnostics'][-1]['event_present'])
+    def test_duplicate_diagnostics_bound(self):
+        l=fixture()+fixture();r=assess('\n'.join(l));self.assertFalse(r['strict_pass'])
+        self.assertEqual(r['event_count'],28);self.assertEqual(len(r['sample_diagnostics']),14)
+    def test_relative_only_diagnostics(self):
+        r=assess('\n'.join(fixture()));self.assertTrue(r['strict_pass'])
+        self.assertEqual(r['sample_diagnostics'][0]['event_relative_ms'],0)
+        self.assertEqual(r['sample_diagnostics'][0]['down_relative_ms'],0)
+        self.assertNotIn('event_time',r['sample_diagnostics'][0])
     def test_no_physical_promotion(self):self.assertFalse(self.runlog(fixture())['physical_output_clock_proven'])
 if __name__=='__main__':unittest.main()

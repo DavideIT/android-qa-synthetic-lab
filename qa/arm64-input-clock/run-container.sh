@@ -72,11 +72,14 @@ for case_id in 0 1 2 3; do
   "${A[@]}" shell pm clear "$pkg" | grep -Fx Success
   "${A[@]}" logcat -c
   start_ns="$(date +%s%N)"
-  timeout 35 "${A[@]}" shell am instrument -w -e case_id "$case_id" "$pkg/.ProbeInstrumentation" | tee "$tmp/instrumentation-$case_id.txt"
-  grep -Fq 'SYNTHETIC_GESTURE_INJECTED' "$tmp/instrumentation-$case_id.txt"
-  grep -Eq '^INSTRUMENTATION_CODE: -1[[:space:]]*$' "$tmp/instrumentation-$case_id.txt"
+  # Collect owned relative receiver diagnostics even when instrumentation rejects the gesture.
+  instrument_rc=0
+  timeout 35 "${A[@]}" shell am instrument -w -e case_id "$case_id" "$pkg/.ProbeInstrumentation" | tee "$tmp/instrumentation-$case_id.txt" || instrument_rc=$?
   "${A[@]}" logcat -d -s SyntheticInputClock:I '*:S' > "$tmp/motion-$case_id.log"
   python3 "$here/verify.py" "$tmp/motion-$case_id.log" "$case_id"
+  test "$instrument_rc" = 0
+  grep -Fq 'SYNTHETIC_GESTURE_INJECTED' "$tmp/instrumentation-$case_id.txt"
+  grep -Eq '^INSTRUMENTATION_CODE: -1[[:space:]]*$' "$tmp/instrumentation-$case_id.txt"
   end_ns="$(date +%s%N)"
   echo "SYNTHETIC_CASE_DONE case=$case_id elapsed_ms=$(( (end_ns-start_ns)/1000000 ))"
   "${A[@]}" shell am force-stop "$pkg"

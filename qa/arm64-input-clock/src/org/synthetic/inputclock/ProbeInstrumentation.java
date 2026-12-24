@@ -31,7 +31,7 @@ public class ProbeInstrumentation extends Instrumentation {
                 MotionEvent e=MotionEvent.obtain(down,actual,action,200+(caseId%2)*100+index*12,650+(caseId/2)*120-index*20,0);
                 e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
                 Log.i("SyntheticInputClock","SEND "+index+" "+actual);
-                boolean accepted=automation.injectInputEvent(e,true);e.recycle();
+                boolean accepted=automation.injectInputEvent(e,false);e.recycle();
                 if(!accepted)throw new Exception("injection rejected");
             }
             SystemClock.sleep(350);
