@@ -21,7 +21,17 @@ tmp="$(mktemp -d "${RUNNER_TEMP:?}/synthetic-clock.XXXXXXXX")"
 mkdir -p "$tmp/home"
 export ADB_SERVER_PORT=5038 ANDROID_USER_HOME="$tmp/home" HOME="$tmp/home"
 net="synthetic-clock-net-$$"; container="synthetic-clock-guest-$$"
-cleanup(){ adb disconnect >/dev/null 2>&1 || true; adb kill-server >/dev/null 2>&1 || true; docker rm -f "$container" >/dev/null 2>&1 || true; docker network rm "$net" >/dev/null 2>&1 || true; rm -rf "$tmp"; }
+cleanup(){
+  local rc=$? container_absent=false network_absent=false
+  adb disconnect >/dev/null 2>&1 || true; adb kill-server >/dev/null 2>&1 || true
+  timeout 12 docker stop -t 8 "$container" >/dev/null 2>&1 || true
+  docker rm -f "$container" >/dev/null 2>&1 || true
+  docker network rm "$net" >/dev/null 2>&1 || true
+  if ! docker inspect "$container" >/dev/null 2>&1; then container_absent=true; fi
+  if ! docker network inspect "$net" >/dev/null 2>&1; then network_absent=true; fi
+  rm -rf "$tmp"
+  printf 'SYNTHETIC_FAILURE_OR_EXIT_CLEANUP container_absent=%s network_absent=%s prior_exit=%s\n' "$container_absent" "$network_absent" "$rc"
+}
 trap cleanup EXIT
 # Only signed synthetic probe built from this exact workflow SHA by previous job.
 python3 "$here/verify_payload.py" "$tmp/probe.apk"
@@ -32,14 +42,11 @@ test "$(docker image inspect -f '{{.Architecture}}' "$image")" = arm64
 docker network create --internal "$net" >/dev/null
 test "$(docker network inspect -f '{{.Internal}}' "$net")" = true
 # Upstream reDroid requires Docker privileged mode; only on disposable hosted public runner, no mounts, host networking, payload inputs or port publishing.
-docker run -d --name "$container" --network "$net" --privileged --memory=7g "$image" androidboot.use_memfd=true androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=320 androidboot.redroid_gpu_mode=guest >/dev/null
+docker run -d --name "$container" --network "$net" --privileged --memory=7g "$image" androidboot.use_memfd=true androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=300 androidboot.redroid_gpu_mode=guest >/dev/null
 test -z "$(docker port "$container")"
-booted=0
-for i in $(seq 1 60); do
- if test "$(docker exec "$container" getprop sys.boot_completed 2>/dev/null || true)" = 1; then booted=1;break;fi
- sleep 2
-done
-test "$booted" = 1 || { echo STOP_CONTAINER_BOOT_TIMEOUT;exit 2; }
+# Before any synthetic fixture install, inspect only bounded state/properties/boot diagnostics.
+# Preserve identical network isolation, GPU mode, image pin and boot deadline.
+python3 "$here/boot_diag.py" "$container" || { echo STOP_CONTAINER_BOOT_DIAGNOSIS;exit 2; }
 host="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$container")"
 [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
 adb connect "$host:5555"
@@ -48,14 +55,36 @@ test "$("${A[@]}" shell getprop ro.build.version.sdk | tr -d '\r')" = 30
 test "$("${A[@]}" shell getprop ro.product.cpu.abi | tr -d '\r')" = arm64-v8a
 test "$("${A[@]}" shell uname -m | tr -d '\r')" = aarch64
 "${A[@]}" shell wm size | grep -F '720x1280'
-"${A[@]}" install "$tmp/probe.apk"
-"${A[@]}" logcat -c
-timeout 35 "${A[@]}" shell am instrument -w org.synthetic.inputclock/.ProbeInstrumentation | tee "$tmp/instrumentation.txt"
-grep -Fq 'SYNTHETIC_GESTURE_INJECTED' "$tmp/instrumentation.txt"
-grep -Eq '^INSTRUMENTATION_CODE: -1[[:space:]]*$' "$tmp/instrumentation.txt"
-"${A[@]}" logcat -d -s SyntheticInputClock:I '*:S' > "$tmp/motion.log"
-python3 "$here/verify.py" "$tmp/motion.log"
-"${A[@]}" shell am force-stop org.synthetic.inputclock
+# Fixed independent owned synthetic cases, reuse exact boot; no device reboot.
+boot_id="$("${A[@]}" shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')"
+[[ "$boot_id" =~ ^[0-9a-f-]{36}$ ]]
+pkg=org.synthetic.inputclock
+for case_id in 0 1 2 3; do
+  test "$("${A[@]}" shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')" = "$boot_id"
+  if "${A[@]}" shell pm path "$pkg" | grep -q '^package:'; then
+    "${A[@]}" uninstall "$pkg" | grep -Fx Success
+  fi
+  ! "${A[@]}" shell pm path "$pkg" | grep -q '^package:'
+  "${A[@]}" install "$tmp/probe.apk" | grep -Fx Success
+  apk_path="$("${A[@]}" shell pm path "$pkg" | tr -d '\r' | sed -n 's/^package://p')"
+  [[ "$apk_path" =~ ^/data/app/[A-Za-z0-9_~./=-]+/base.apk$ ]]
+  test "$("${A[@]}" shell sha256sum "$apk_path" | cut -d' ' -f1)" = "$FIXTURE_SHA256"
+  "${A[@]}" shell pm clear "$pkg" | grep -Fx Success
+  "${A[@]}" logcat -c
+  start_ns="$(date +%s%N)"
+  timeout 35 "${A[@]}" shell am instrument -w -e case_id "$case_id" "$pkg/.ProbeInstrumentation" | tee "$tmp/instrumentation-$case_id.txt"
+  grep -Fq 'SYNTHETIC_GESTURE_INJECTED' "$tmp/instrumentation-$case_id.txt"
+  grep -Eq '^INSTRUMENTATION_CODE: -1[[:space:]]*$' "$tmp/instrumentation-$case_id.txt"
+  "${A[@]}" logcat -d -s SyntheticInputClock:I '*:S' > "$tmp/motion-$case_id.log"
+  python3 "$here/verify.py" "$tmp/motion-$case_id.log" "$case_id"
+  end_ns="$(date +%s%N)"
+  echo "SYNTHETIC_CASE_DONE case=$case_id elapsed_ms=$(( (end_ns-start_ns)/1000000 ))"
+  "${A[@]}" shell am force-stop "$pkg"
+  "${A[@]}" uninstall "$pkg" | grep -Fx Success
+  ! "${A[@]}" shell pm path "$pkg" | grep -q '^package:'
+  test "$("${A[@]}" shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')" = "$boot_id"
+done
+echo SYNTHETIC_FOUR_CASES_ONE_BOOT_PASS
 adb disconnect "$host:5555"
 adb kill-server
 timeout 15 docker stop -t 10 "$container" >/dev/null
