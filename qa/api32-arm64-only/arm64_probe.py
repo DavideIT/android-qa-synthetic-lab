@@ -45,10 +45,10 @@ def path_status(proc):
  if proc.returncode==0 and not err and re.fullmatch(r'package:/data/app/[A-Za-z0-9_+=./~-]+/base\.apk',out):return 'present'
  return 'unknown'
 def summary(row,clean):
- return {'schema':'synthetic-api32-arm64-only-v3','sdk_api':32,'gpu_mode':MODE,'arm64':row,'arm32':{'passed':False,'reason':'NOT_ATTEMPTED_ACTUAL_API32_V2_ABI32_EMPTY'},'passed':row.get('passed') is True and clean,'strict_clean_after':clean,'one_boot':True,'application_credit':0,'raw_game_assets':False}
+ return {'schema':'synthetic-api32-arm64-only-v4','sdk_api':32,'gpu_mode':MODE,'arm64':row,'arm32':{'passed':False,'reason':'NOT_ATTEMPTED_ACTUAL_API32_V2_ABI32_EMPTY'},'passed':row.get('passed') is True and clean,'strict_clean_after':clean,'one_boot':True,'application_credit':0,'raw_game_assets':False}
 class Real:
  def __init__(self,tmp,adb):
-  self.tmp=tmp;self.adb=adb;self.deadline=time.monotonic()+540;self.namespace_verified=False
+  self.tmp=tmp;self.adb=adb;self.deadline=time.monotonic()+540;self.namespace_verified=False;self.profile_written=False
  def proc(self,*a,timeout=12):
   remain=self.deadline-time.monotonic();need(remain>1,'proof time exhausted')
   p=subprocess.run([str(self.adb),'-s',SERIAL,*map(str,a)],capture_output=True,timeout=min(timeout,remain))
@@ -67,10 +67,22 @@ class Real:
   need(self.text('shell','getprop','ro.dalvik.vm.native.bridge') not in ('','0'),'native bridge absent')
   return {'namespace_loopback':True,'api':32,'primary_abi':'x86_64','bridge':True,'abilist64':self.text('shell','getprop','ro.product.cpu.abilist64').split(','),'abilist32':[x for x in self.text('shell','getprop','ro.product.cpu.abilist32').split(',') if x]}
  def baseline(self):
-  q={'boot_id':('cat','/proc/sys/kernel/random/boot_id'),'android_id':('settings','--user','0','get','secure','android_id'),'user':('am','get-current-user'),'packages':('pm','list','packages','-3'),'all_packages':('pm','list','packages','-3','-u'),'size':('wm','size'),'density':('wm','density'),'config':('am','get-config'),'rotation':('settings','get','system','user_rotation'),'auto_rotation':('settings','get','system','accelerometer_rotation'),'font_scale':('settings','get','system','font_scale')}
+  q={'boot_id':('cat','/proc/sys/kernel/random/boot_id'),'android_id':('settings','--user','0','get','secure','android_id'),'user':('am','get-current-user'),'packages':('pm','list','packages','-3'),'all_packages':('pm','list','packages','-3','-u'),'size':('wm','size'),'density':('wm','density'),'config':('am','get-config'),'rotation':('settings','--user','0','get','system','user_rotation'),'auto_rotation':('settings','--user','0','get','system','accelerometer_rotation'),'font_scale':('settings','get','system','font_scale')}
   r={k:self.text('shell',*v) for k,v in q.items()};need(re.fullmatch('[a-f0-9-]{36}',r['boot_id']) and re.fullmatch('[a-f0-9]{16}',r['android_id']) and r['user']=='0','guest identity')
   need(r['size'].splitlines()[-1].split(':')[-1].strip()=='720x1280' and r['density'].splitlines()[-1].split(':')[-1].strip()=='320','exact view')
   return r
+ def establish_profile(self,settled):
+  need(self.namespace_verified and not self.profile_written,'synthetic profile write scope/one-shot')
+  base=self.baseline();need(same_clean(settled,base),'synthetic guest changed after initial configuration settled')
+  # One supported Android system-settings profile initialization in empty
+  # synthetic guest only, before any APK installation. Never rewrite after freeze.
+  self.profile_written=True
+  self.text('shell','settings','--user','0','put','system','accelerometer_rotation','0')
+  self.text('shell','settings','--user','0','put','system','user_rotation','0')
+  rot=self.text('shell','settings','--user','0','get','system','user_rotation')
+  auto=self.text('shell','settings','--user','0','get','system','accelerometer_rotation')
+  need(rot=='0' and auto=='0','synthetic rotation profile readback differs')
+  return {'synthetic_empty_guest_profile_only':True,'one_shot_profile_initialization':True,'writes':2,'user':0,'user_rotation':rot,'accelerometer_rotation':auto,'no_game_installed':True}
  def pid(self,c):return self.text('shell','pidof',c.pkg,check=False)
  def focus(self,c,activity):
   txt=self.text('shell','dumpsys','activity','activities');return any(c.pkg+'/' in x and activity in x for x in txt.splitlines() if 'mResumedActivity' in x or 'topResumedActivity' in x)
@@ -133,7 +145,7 @@ class Real:
   result={'case':c.name,'abi':c.abi,'passed':False,'native_jni':False,'synthetic_ui':False,'synthetic_gpu':False,'cleanup':False,'application_credit':0}
   start=time.monotonic()
   try:
-   need(same_clean(base,self.baseline()),'pre-case cleanliness identity mismatch')
+   before=self.baseline();result['pre_case_changed_fields']=baseline_diff(base,before);need(same_clean(base,before),'pre-case cleanliness identity mismatch')
    result['local_fixture']=local_apk(f,c)
    if c.abi not in host['abilist64']:
     result['reason']='ABI_NOT_ADVERTISED_BY_API32';return result
@@ -158,16 +170,28 @@ class Real:
    if not result['cleanup']:result['passed']=False
    result['seconds']=round(time.monotonic()-start,3)
   return result
+def validate_locked_clean(b):
+ need(same_clean(b,b),'initial guest became dirty')
+ need(b['rotation']=='0' and b['auto_rotation']=='0','synthetic rotation lock changed after one-shot initialization')
+def freeze_baseline(backend,clock=None,sleep=None,locked=True):
+ clock=clock or time.monotonic;sleep=sleep or time.sleep
+ def validate(b):
+  if locked:validate_locked_clean(b)
+  else:need(same_clean(b,b),'initial guest became dirty')
+ base=backend.baseline();validate(base);identity0={k:base[k] for k in ('boot_id','android_id','user','packages','all_packages','size','density')}
+ first=clock();streak=1;polls=1
+ for _ in range(11):
+  sleep(2.5);n=backend.baseline();now=clock();polls+=1;validate(n)
+  need(all(n[k]==v for k,v in identity0.items()),'immutable guest identity changed before baseline freeze')
+  if same_clean(base,n):
+   streak+=1
+   if streak>=3 and now-first>=5.0:return n,{'full_reads':polls,'consecutive_equal_reads':streak,'stable_span_seconds':round(now-first,3),'interval_seconds':2.5,'exact_full_baseline_frozen':locked,'initial_configuration_settled':not locked}
+  else:
+   print('SYNTHETIC_API32_BOOT_BASELINE_CHANGE '+json.dumps(baseline_diff(base,n),sort_keys=True),flush=True);base=n;first=now;streak=1
+ raise RuntimeError('initial full guest baseline never stabilized across three reads/5 seconds')
 def execute(backend):
- host=backend.gate();base=backend.baseline();need(same_clean(base,base),'initial guest not clean')
- # Stabilize before admission with two consecutive identical full observations.
- polls=1
- for _ in range(5):
-  time.sleep(1);next_=backend.baseline();polls+=1
-  need(same_clean(next_,next_),'initial guest became dirty')
-  if same_clean(base,next_):break
-  print('SYNTHETIC_API32_BOOT_BASELINE_CHANGE '+json.dumps(baseline_diff(base,next_),sort_keys=True),flush=True);base=next_
- else:raise RuntimeError('initial full guest baseline never stabilized')
+ host=backend.gate();settled,initial=freeze_baseline(backend,locked=False);profile=backend.establish_profile(settled);base,stability=freeze_baseline(backend)
+ print('SYNTHETIC_API32_PROFILE_FROZEN '+json.dumps({'initial_configuration':initial,'profile':profile,'stability':stability},sort_keys=True),flush=True)
  result=backend.one(ARM64,base,host)
  try:
   after=backend.baseline();clean=result['cleanup'] and same_clean(base,after);result['post_case_baseline_changed_fields']=baseline_diff(base,after)
@@ -175,7 +199,7 @@ def execute(backend):
  result['post_case_clean_recheck']=clean
  if not clean:result['passed']=False
  print('SYNTHETIC_API32_ARM64_RESULT '+json.dumps(result,sort_keys=True),flush=True)
- receipt=summary(result,clean);receipt['host']=host;receipt['initial_stability_polls']=polls;return receipt
+ receipt=summary(result,clean);receipt['host']=host;receipt['initial_configuration']=initial;receipt['profile']=profile;receipt['baseline_stability']=stability;return receipt
 def main():
  a=argparse.ArgumentParser();a.add_argument('tmp',type=pathlib.Path);a.add_argument('adb',type=pathlib.Path);x=a.parse_args();r=execute(Real(x.tmp,x.adb));print('SYNTHETIC_API32_ARM64_ONLY_RESULT '+json.dumps(r,sort_keys=True),flush=True)
  raise SystemExit(0 if r['passed'] else 2)

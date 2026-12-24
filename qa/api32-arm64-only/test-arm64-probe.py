@@ -2,6 +2,11 @@ import contextlib,io,pathlib,subprocess,tempfile,unittest,struct,zipfile
 from unittest.mock import patch
 import arm64_probe as p
 def result(rc=0,out=b'',err=b''):return subprocess.CompletedProcess([],rc,out,err)
+class Clock:
+ def __init__(self):self.t=0.0
+ def now(self):return self.t
+ def sleep(self,n):self.t+=n
+
 def baseline():return dict(boot_id='x',android_id='y',user='0',packages='',all_packages='',size='720x1280',density='320',config='en',rotation='0',auto_rotation='0',font_scale='1.0')
 def state(inst=False,known=False,path='absent'):return {'installed':inst,'known':known,'path':path,'unrelated_installed_count':0,'unrelated_known_count':0}
 class Test(unittest.TestCase):
@@ -50,9 +55,11 @@ class Test(unittest.TestCase):
    def __init__(self):self.calls=[]
    def gate(self):return {'api':32,'abilist64':['arm64-v8a'],'abilist32':[]}
    def baseline(self):return baseline()
+   def establish_profile(self,settled):return {'synthetic_empty_guest_profile_only':True,'user_rotation':'0','accelerometer_rotation':'0'}
    def one(self,c,base,host):self.calls.append(c.name);return {'case':c.name,'passed':True,'cleanup':True}
   f=Fake()
-  with patch('arm64_probe.time.sleep'),contextlib.redirect_stdout(io.StringIO()):r=p.execute(f)
+  clock=Clock()
+  with patch('arm64_probe.time.sleep',side_effect=clock.sleep),patch('arm64_probe.time.monotonic',side_effect=clock.now),contextlib.redirect_stdout(io.StringIO()):r=p.execute(f)
   self.assertEqual(f.calls,['arm64']);self.assertTrue(r['passed']);self.assertIn('NOT_ATTEMPTED',r['arm32']['reason'])
  def test_exact_arm64_elf_only(self):
   with tempfile.TemporaryDirectory() as t:
@@ -61,4 +68,59 @@ class Test(unittest.TestCase):
    self.assertEqual(p.local_apk(f,c)['abi_only'],'arm64-v8a')
    with zipfile.ZipFile(f,'w') as z:z.writestr(c.lib,b);z.writestr('lib/armeabi-v7a/a.so',b)
    self.assertRaises(RuntimeError,p.local_apk,f,c)
+class ProfileTests(unittest.TestCase):
+ def test_three_full_reads_span_at_least_five_seconds(self):
+  class F:
+   def baseline(self):return baseline()
+  c=Clock();b,m=p.freeze_baseline(F(),clock=c.now,sleep=c.sleep)
+  self.assertEqual(m['consecutive_equal_reads'],3);self.assertEqual(m['stable_span_seconds'],5.0);self.assertTrue(m['exact_full_baseline_frozen'])
+ def test_initial_auto_rotation_settles_before_one_time_write(self):
+  class F:
+   def __init__(self):self.r=iter([baseline(),dict(baseline(),auto_rotation='1'),dict(baseline(),auto_rotation='1'),dict(baseline(),auto_rotation='1')])
+   def baseline(self):return next(self.r)
+  c=Clock()
+  with contextlib.redirect_stdout(io.StringIO()):b,m=p.freeze_baseline(F(),clock=c.now,sleep=c.sleep,locked=False)
+  self.assertEqual(b['auto_rotation'],'1');self.assertEqual(m['full_reads'],4);self.assertGreaterEqual(m['stable_span_seconds'],5);self.assertTrue(m['initial_configuration_settled'])
+ def test_rotation_drift_after_lock_rejected_no_rewrite(self):
+  class F:
+   def __init__(self):self.r=iter([baseline(),dict(baseline(),auto_rotation='1')])
+   def baseline(self):return next(self.r)
+  c=Clock();self.assertRaises(RuntimeError,p.freeze_baseline,F(),c.now,c.sleep)
+ def test_immutable_identity_drift_rejected(self):
+  class F:
+   def __init__(self):self.r=iter([baseline(),dict(baseline(),boot_id='different')])
+   def baseline(self):return next(self.r)
+  c=Clock();self.assertRaises(RuntimeError,p.freeze_baseline,F(),c.now,c.sleep)
+ def test_nonstable_config_bounded(self):
+  class F:
+   def __init__(self):self.n=0
+   def baseline(self):self.n+=1;return dict(baseline(),config=str(self.n))
+  c=Clock()
+  with contextlib.redirect_stdout(io.StringIO()):self.assertRaises(RuntimeError,p.freeze_baseline,F(),c.now,c.sleep)
+  self.assertLessEqual(c.t,27.5)
+ def test_profile_writes_exact_two_and_reject_repeat(self):
+  s=p.Real(None,None);s.namespace_verified=True
+  with patch.object(s,'baseline',return_value=baseline()),patch.object(s,'text',side_effect=['','','0','0']) as m:
+   r=s.establish_profile(baseline());self.assertEqual(r['writes'],2);self.assertEqual(r['accelerometer_rotation'],'0')
+   self.assertEqual(m.call_args_list[0].args,('shell','settings','--user','0','put','system','accelerometer_rotation','0'))
+   self.assertEqual(m.call_args_list[1].args,('shell','settings','--user','0','put','system','user_rotation','0'))
+   self.assertRaises(RuntimeError,s.establish_profile,baseline());self.assertEqual(m.call_count,4)
+ def test_profile_no_writes_when_unsettled_or_dirty(self):
+  s=p.Real(None,None);s.namespace_verified=True
+  with patch.object(s,'baseline',return_value=dict(baseline(),packages='package:x')),patch.object(s,'text') as m:
+   self.assertRaises(RuntimeError,s.establish_profile,baseline());m.assert_not_called()
+ def test_bad_profile_readback_never_rewrites(self):
+  s=p.Real(None,None);s.namespace_verified=True
+  with patch.object(s,'baseline',return_value=baseline()),patch.object(s,'text',side_effect=['','','0','1']) as m:
+   self.assertRaises(RuntimeError,s.establish_profile,baseline());self.assertRaises(RuntimeError,s.establish_profile,baseline());self.assertEqual(m.call_count,4)
+ def test_post_case_drift_still_fails_without_waiver(self):
+  class F:
+   def __init__(self):self.done=False
+   def gate(self):return {'abi':'arm64-v8a'}
+   def baseline(self):return dict(baseline(),auto_rotation='1') if self.done else baseline()
+   def establish_profile(self,settled):return {'synthetic_empty_guest_profile_only':True}
+   def one(self,c,base,host):self.done=True;return {'case':c.name,'passed':True,'cleanup':True}
+  c=Clock()
+  with patch('arm64_probe.time.sleep',side_effect=c.sleep),patch('arm64_probe.time.monotonic',side_effect=c.now),contextlib.redirect_stdout(io.StringIO()):r=p.execute(F())
+  self.assertFalse(r['passed']);self.assertIn('auto_rotation',r['arm64']['post_case_baseline_changed_fields'])
 if __name__=='__main__':unittest.main()
