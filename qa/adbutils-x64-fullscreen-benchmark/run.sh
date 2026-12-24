@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Public-safe synthetic-only capability; NO ORIGINAL/CANDIDATE/ASSETS/SECRETS.
+set -euo pipefail
+umask 077
+here="$(cd "$(dirname "$0")" && pwd)"
+fixture="$(cd "$here/../arm32-capability" && pwd)"
+test "${GITHUB_ACTIONS:-}" = true
+test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+test "${RUNNER_ARCH:-}" = X64
+test "${RUNNER_OS:-}" = Linux
+test "$(uname -m)" = x86_64
+python - <<'PY'
+import os,json
+assert json.load(open(os.environ['GITHUB_EVENT_PATH']))['repository']['private'] is False
+PY
+test -c /dev/kvm || { echo "STOP_KVM_DEVICE_ABSENT"; exit 2; }
+sdk="${ANDROID_HOME:?existing SDK required}"
+ndk="$sdk/ndk/27.3.13750724"
+grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*27\.3\.13750724$' "$ndk/source.properties"
+bt="$sdk/build-tools/36.0.0"; jar="$sdk/platforms/android-36/android.jar"
+test -x "$bt/d8"; test -f "$jar"; test -x "$sdk/platform-tools/adb"
+free="$(df -B1 --output=avail "${RUNNER_TEMP:?}" | tail -1 | tr -d ' ')"
+test "$free" -ge 12884901888 || { echo "STOP_INSUFFICIENT_EPHEMERAL_DISK"; exit 2; }
+tmp="$(mktemp -d "$RUNNER_TEMP/synthetic-arm32-synthetic.XXXXXXXX")"
+python3 -c 'import time; print(time.perf_counter())' > "$tmp/common-start.txt"
+mkdir -p "$tmp/home" "$tmp/sdk" "$tmp/avd" "$tmp/evidence" "$tmp/sdk-install-tmp"
+ln -s "$sdk/platform-tools" "$tmp/sdk/platform-tools"
+# Only dedicated ephemeral runner KVM device. Preserve existing ACL, never chmod world.
+getfacl -p /dev/kvm > "$tmp/kvm.acl"
+acl_changed=0
+cleanup() {
+  if [ "$acl_changed" = 1 ]; then sudo setfacl --restore="$tmp/kvm.acl" >/dev/null 2>&1 || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+if test ! -r /dev/kvm || test ! -w /dev/kvm; then
+ sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+ acl_changed=1
+fi
+python - <<'PY'
+import fcntl,os
+with open('/dev/kvm','rb+',buffering=0) as f:assert fcntl.ioctl(f,0xae00,0)==12
+PY
+# Compile synthetic-only fixture before any network transfer.
+phase() { printf '%s %s\n' "$1" "$2"; }
+export SYNTHETIC_BUILD_TOOLS="$bt" SYNTHETIC_ANDROID_JAR="$jar" SYNTHETIC_NDK_HOME="$ndk"
+start="$(date +%s)"
+bash "$here/fixture/build-probe.sh" "$tmp/probe"
+phase fixture_build_s "$(( $(date +%s) - start ))"
+# Explicitly authorized package-specific official SDK manager; only these two exact
+# packages, exact scoped license text, actual manager-written acceptance, and
+# archive bytes retained and verified before any emulator guest execution.
+manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+test -x "$manager"
+start="$(date +%s)"
+python3 "$fixture/install-sdk-packages.py" "$manager" "$tmp/sdk" "$tmp/sdk-install-tmp"
+phase sdk_install_s "$(( $(date +%s) - start ))"
+python3 "$here/../adbutils-x64-benchmark/dependency-install.py" "$tmp"
+em="$tmp/sdk/emulator/emulator"
+"$em" -accel-check > "$tmp/evidence/accel.txt" 2>&1
+grep -Eiq 'KVM.*(usable|installed)' "$tmp/evidence/accel.txt"
+cat "$tmp/evidence/accel.txt"
+"$em" -help-gpu > "$tmp/evidence/gpu.txt" 2>&1
+grep -Eq '^[[:space:]]*swiftshader[[:space:]]+->' "$tmp/evidence/gpu.txt" || { echo "STOP_GPU_MODE_UNSUPPORTED"; exit 2; }
+# Run emulator and normal ADB authentication in a new network namespace, loopback only.
+# No private transfer or external listener. Drop to standard runner user.
+sudo unshare --net -- bash -c 'ip link set lo up; exec runuser -u "$1" -- env -i HOME="$2/home" ANDROID_HOME="$2/sdk" ANDROID_SDK_ROOT="$2/sdk" ANDROID_AVD_HOME="$2/avd" ANDROID_EMULATOR_HOME="$2/home" PATH=/usr/bin:/bin bash "$3" "$2" "$4"' _ "$(id -un)" "$tmp" "$here/guest.sh" "$sdk/platform-tools/adb"
+echo "ADBUTILS_FULLSCREEN_SYNTHETIC_BENCHMARK_COMPLETED_NO_APPLICATION_CREDIT"
