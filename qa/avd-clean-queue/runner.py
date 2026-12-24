@@ -5,7 +5,7 @@ No external network in guest namespace; no game files, credentials, cache or art
 from __future__ import annotations
 import argparse,fcntl,hashlib,json,math,os,pathlib,re,secrets,shutil,signal,socket,subprocess,sys,time,xml.etree.ElementTree as ET
 from state_machine import Bench,Fixture,Guest,Host,CaseResult,PACKAGES,need,Stop,sha_file
-SERIAL='emulator-5554';IMAGE='system-images;android-30;google_apis;x86_64';EMULATOR_REV='37.3.10';IMAGE_REV='16'
+SERIAL='emulator-5554';IMAGE='system-images;android-30;google_apis;x86_64';EMULATOR_REV='37.3.10';EMULATOR_BUILD='16970787';IMAGE_REV='16'
 OBSERVE="""set -e
 printf '%s\\n' @@BOOT
 cat /proc/sys/kernel/random/boot_id
@@ -51,6 +51,28 @@ def parse_observation(s,avd):
  markers=[]
  for x in out['@@MARKERS']:need(re.fullmatch('/data/local/tmp/avd-lab-[a-f0-9]{32}',x),'unexpected marker entry');markers.append(x.rsplit('/',1)[1])
  return Guest(avd,SERIAL,one('@@BOOT'),one('@@ANDROID'),one('@@FINGERPRINT'),one('@@ABI'),int(one('@@SDK')) if one('@@SDK').isdigit() else -1,one('@@READY')=='1',pk('@@PACKAGES'),pk('@@ALLPACKAGES'),pk('@@THIRD'),tuple(sorted(markers))).validate()
+def command_phase(argv):
+ tool=pathlib.Path(argv[0]).name
+ if tool=='emulator' and len(argv)>1 and argv[1] in ('-accel-check','-help-gpu'):return tool+':'+argv[1]
+ if tool=='avdmanager' and len(argv)>2 and tuple(argv[1:3])==('create','avd'):return tool+':create-avd'
+ if tool=='adb':
+  action=argv[3] if len(argv)>3 and argv[1]=='-s' else argv[1] if len(argv)>1 else ''
+  if action in ('start-server','devices','shell','emu','install'):return 'adb:'+action
+ return tool+':other'
+def diagnostics(data):
+ # Do not expose paths, environment or arbitrary raw subprocess output; report
+ # bounded digest/length, and only static recognized failure classes.
+ sample=data[:131072].decode('utf-8','replace')
+ markers={'qt_platform':r'(?i)qt.qpa|platform plugin|xcb.*(failed|could not)','missing_avd':r'(?i)no avd specified|unknown avd','missing_executable':r"(?i)can.t find.*executable|no such file or directory",'missing_library':r'(?i)error while loading shared libraries','permission':r'(?i)permission denied|operation not permitted','invalid_option':r'(?i)unknown option|unrecognized option|invalid.*parameter','kvm':r'(?i)kvm.*(not usable|not installed|failed|denied)','graphics':r'(?i)(gpu|vulkan|egl|opengl).*(failed|error|unsupported)','adb_transport':r'(?i)device (offline|unauthorized|not found)|no devices/emulators found'}
+ return {'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest(),'recognized_classes':sorted(k for k,v in markers.items() if re.search(v,sample))}
+def parse_runtime_identity(data):
+ # Startup INFO is emitted by the actual launched emulator process. Version
+ # and build ID must both match the official archived package, with no ambiguity.
+ text=data.decode('utf-8','replace')
+ lines=[x for x in text.splitlines() if 'Android emulator version' in x];entries=[re.search(r'Android emulator version ([0-9.]+) \(build_id ([0-9]+)\)(?:[ \t]|$)',x) for x in lines]
+ need(entries and all(entries),'actual boot emulator identity line malformed or absent');entries=[x.groups() for x in entries]
+ need(set(entries)<= {(EMULATOR_REV,EMULATOR_BUILD),(EMULATOR_REV+'.0',EMULATOR_BUILD)},'actual boot emulator version/build absent or mismatched')
+ return {'revision':EMULATOR_REV,'build_id':EMULATOR_BUILD,'reported_versions':sorted({x[0] for x in entries})}
 class Real:
  def __init__(self,sdk,manager,root,budget):
   self.sdk=sdk;self.em=sdk/'emulator/emulator';self.adb=sdk/'platform-tools/adb';self.manager=manager;self.root=root;self.deadline=time.monotonic()+budget;self.proc=None;self.identity=None;self.avd_dir=None;self.ini=None;self.log=None;self.events=[];self.adb_server=False
@@ -59,12 +81,17 @@ class Real:
   q=self.deadline-time.monotonic();need(q>=1,'benchmark wall budget exhausted');return min(upper,q)
  def run(self,argv,timeout=15,check=True,input_bytes=None,merge=False):
   # Commands output only synthetic identities; never echo arguments or process environment.
+  phase=command_phase(argv)
   try:p=subprocess.run([str(x) for x in argv],input=input_bytes,capture_output=True,timeout=self.remain(timeout),env=self.env)
   except subprocess.TimeoutExpired as e:
-   if check:raise Stop('bounded local command timed out') from e
+   if check:
+    self.events.append({'phase':'command_failure','command':phase,'timeout':True,'diagnostics':diagnostics((e.stdout or b'')+(e.stderr or b''))})
+    raise Stop('bounded local command timed out: '+phase) from e
    return -1,''
-  need(len(p.stdout)+len(p.stderr)<=2*1024*1024,'local command output oversized')
-  if check:need(p.returncode==0,'local command failed: '+pathlib.Path(argv[0]).name)
+  need(len(p.stdout)+len(p.stderr)<=2*1024*1024,'local command output oversized: '+phase)
+  if check and p.returncode!=0:
+   self.events.append({'phase':'command_failure','command':phase,'exit_status':p.returncode,'diagnostics':diagnostics(p.stdout+p.stderr)})
+   raise Stop('local command failed: '+phase+' exit='+str(p.returncode))
   return p.returncode,(p.stdout+(p.stderr if merge else b'')).decode('utf-8','strict').replace('\r','')
  def preflight(self):
   start=time.monotonic()
@@ -72,9 +99,14 @@ class Real:
   need(self.em.is_file() and self.adb.is_file() and self.manager.is_file(),'SDK prerequisite absent')
   ep=props(self.sdk/'emulator/source.properties');im=props(self.sdk/'system-images/android-30/google_apis/x86_64/source.properties');need(ep.get('Pkg.Revision')==EMULATOR_REV and im.get('Pkg.Revision')==IMAGE_REV and im.get('AndroidVersion.ApiLevel')=='30' and im.get('SystemImage.Abi')=='x86_64' and im.get('SystemImage.TagId')=='google_apis','SDK package revision/image identity mismatch')
   with open('/dev/kvm','rb+',buffering=0) as k:need(fcntl.ioctl(k,0xae00,0)==12,'KVM ioctl version failed')
-  _,v=self.run([self.em,'-version'],timeout=15,merge=True);need(EMULATOR_REV in v,'actual emulator version mismatch');_,v=self.run([self.em,'-accel-check'],timeout=15,merge=True);need(re.search(r'KVM.*(?:usable|installed)',v,re.I) is not None,'actual KVM acceleration unsupported');_,v=self.run([self.em,'-help-gpu'],timeout=15,merge=True);need(re.search(r'(?m)^\s*swangle\s+->',v) is not None,'actual swangle unsupported')
+  self.events.append({'phase':'preflight_sdk_namespace_kvm','emulator_revision_metadata':EMULATOR_REV,'image_revision':IMAGE_REV,'kvm_ioctl_12':True,'network_interfaces':['lo']})
+  # The separately qualified -accel-check/-help-gpu launch path is retained.
+  # The actual version/build gate belongs to every production boot, not a
+  # separate QEMU version command that can take a different launcher path.
+  _,v=self.run([self.em,'-accel-check'],timeout=15,merge=True);ok=re.search(r'(?m)^KVM \(version 12\) is installed and usable\.$',v) is not None;self.events.append({'phase':'preflight_accel_check','exit_status':0,'kvm_usable':ok,'diagnostics':diagnostics(v.encode())});need(ok,'actual KVM acceleration unsupported')
+  _,v=self.run([self.em,'-help-gpu'],timeout=15,merge=True);ok=re.search(r'(?m)^\s*swangle\s+->',v) is not None;self.events.append({'phase':'preflight_help_gpu','exit_status':0,'swangle_help':ok,'diagnostics':diagnostics(v.encode())});need(ok,'actual swangle unsupported')
   self.run([self.adb,'start-server'],timeout=20);self.adb_server=True;need(not self.devices(),'preexisting ADB device')
-  self.events.append({'phase':'preflight','emulator_revision':EMULATOR_REV,'image_revision':IMAGE_REV,'kvm_ioctl_12':True,'swangle_help':True,'network_interfaces':['lo'],'seconds':time.monotonic()-start})
+  self.events.append({'phase':'preflight','emulator_revision_metadata':EMULATOR_REV,'image_revision':IMAGE_REV,'actual_boot_version_required':True,'kvm_ioctl_12':True,'swangle_help':True,'network_interfaces':['lo'],'seconds':time.monotonic()-start})
  def devices(self):
   _,s=self.run([self.adb,'devices'],timeout=7);ls=[x.strip() for x in s.splitlines() if x.strip()];need(ls and ls[0]=='List of devices attached','ADB list invalid');rows=[]
   for x in ls[1:]:
@@ -89,7 +121,19 @@ class Real:
   cfg=self.avd_dir/'config.ini';q=props(cfg);q.update({'hw.gpu.enabled':'yes','hw.gpu.mode':'swangle','hw.ramSize':'3072','hw.cpu.ncore':'2','hw.lcd.width':'720','hw.lcd.height':'1280','hw.lcd.density':'320','hw.sdCard':'no','hw.camera.front':'none','hw.camera.back':'none','hw.keyboard':'no','showDeviceFrame':'no','disk.dataPartition.size':'3G'});cfg.write_text(''.join(f'{k}={v}\n' for k,v in sorted(q.items())))
   need(not (self.avd_dir/'snapshots').exists() and not (self.avd_dir/'sdcard.img').exists(),'fresh AVD includes saved snapshot/SD data');self.events.append({'phase':'create_avd','tag':tag,'seconds':time.monotonic()-start,'config_sha256':sha_file(cfg)})
   args=[self.em,'-avd',name,'-port','5554','-no-window','-no-audio','-no-boot-anim','-no-metrics','-no-snapshot-load','-no-snapshot-save','-wipe-data','-gpu','swangle','-feature','-Vulkan','-accel','on','-cores','2','-memory','3072','-camera-front','none','-camera-back','none']
-  self.log=(self.root/(name+'.log')).open('wb');self.proc=subprocess.Popen([str(x) for x in args],stdout=self.log,stderr=subprocess.STDOUT,env=self.env,start_new_session=True);self.identity=Host(self.proc.pid,process_ticks(self.proc.pid),name).validate();self.ready(self.identity,'cold_boot',120);self.events.append({'phase':'cold_boot_total','tag':tag,'seconds':time.monotonic()-start});return self.identity
+  log_path=self.root/(name+'.log');self.log=log_path.open('wb');self.proc=subprocess.Popen([str(x) for x in args],stdout=self.log,stderr=subprocess.STDOUT,env=self.env,start_new_session=True);self.identity=Host(self.proc.pid,process_ticks(self.proc.pid),name).validate()
+  try:
+   self.ready(self.identity,'cold_boot',120)
+   # Startup identity is checked before observing or installing any fixture.
+   with log_path.open('rb') as f:data=f.read(2*1024*1024+1)
+   need(len(data)<=2*1024*1024,'actual boot diagnostic output oversized')
+   ident=parse_runtime_identity(data)
+   self.events.append({'phase':'actual_boot_identity','tag':tag,**ident,'diagnostics':diagnostics(data)})
+  except Exception:
+   with log_path.open('rb') as f:data=f.read(2*1024*1024)
+   self.events.append({'phase':'cold_boot_failure','tag':tag,'exit_status':self.proc.poll(),'diagnostics':diagnostics(data)})
+   raise
+  self.events.append({'phase':'cold_boot_total','tag':tag,'seconds':time.monotonic()-start});return self.identity
  def ready(self,h,phase,limit):
   t=time.monotonic();stop=min(self.deadline,t+limit);attempts=0
   while time.monotonic()<stop:
