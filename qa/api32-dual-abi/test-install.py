@@ -1,3 +1,4 @@
+import zipfile
 import importlib.util,tempfile,pathlib,unittest,hashlib,xml.etree.ElementTree as ET
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('i',pathlib.Path(__file__).with_name('install-sdk-packages.py'));i=importlib.util.module_from_spec(spec);spec.loader.exec_module(i)
@@ -74,4 +75,25 @@ class Tests(unittest.TestCase):
  def test_scoped_wrong_boundary_and_invalid_utf8_denied(self):
   for body in (b'License android-sdk-license:\n----------\n'+TEXT.encode()+b'\n----------\nAccept? (y/N): ',b'License android-sdk-license:\n'+b'-'*39+b'\n'+TEXT.encode()+b'\xff\n'+b'-'*39+b'\nAccept? (y/N): '):
    m=i.Prompt();self.assertRaises(i.p.Stop,m.decision,body);self.assertFalse(m.accepted);self.assertIsNone(m.expected_receipt_sha1)
+class API32LegacyMetadataTests(unittest.TestCase):
+ RAW=b"Pkg.Desc=System Image x86_64 with Google APIs.\nPkg.Revision=4\nPkg.Dependencies=emulator#30.7.3\nAndroidVersion.ApiLevel=32\nSystemImage.Abi=x86_64\nSystemImage.TagId=google_apis\nSystemImage.TagDisplay=Google APIs\nSystemImage.GpuSupport=true\nAddon.VendorId=google\nAddon.VendorDisplay=Google Inc.\n\n"
+ XML=b"""<repository><localPackage path="system-images;android-32;google_apis;x86_64"><type-details><api-level>32</api-level><tag><id>google_apis</id></tag><vendor><id>google</id></vendor><abi>x86_64</abi></type-details><revision><major>8</major></revision><uses-license ref="android-sdk-license"/><dependencies><dependency path="emulator"><min-revision><major>30</major><minor>7</minor><micro>3</micro></min-revision></dependency></dependencies></localPackage></repository>"""
+ def setUp(self):
+  self.t=tempfile.TemporaryDirectory();self.addCleanup(self.t.cleanup);self.sdk=pathlib.Path(self.t.name);em=self.sdk/'emulator';em.mkdir();(em/'source.properties').write_text('Pkg.Revision=37.3.10\n');(em/'emulator').touch()
+  self.im=self.sdk/'system-images/android-32/google_apis/x86_64';self.im.mkdir(parents=True);(self.im/'system.img').touch();(self.im/'source.properties').write_bytes(self.RAW);(self.im/'package.xml').write_bytes(self.XML)
+ def test_exact_legacy_raw_and_local_xml_revision8(self):i.verify_installed(self.sdk)
+ def test_rewritten_revision8_source_rejected(self):
+  (self.im/'source.properties').write_bytes(self.RAW.replace(b'Pkg.Revision=4',b'Pkg.Revision=8'));self.assertRaises(i.p.Stop,i.verify_installed,self.sdk)
+ def test_wrong_local_xml_revision_api_abi_dependency_license(self):
+  for old,new in ((b'<major>8</major>',b'<major>4</major>'),(b'<api-level>32</api-level>',b'<api-level>30</api-level>'),(b'<abi>x86_64</abi>',b'<abi>x86</abi>'),(b'<minor>7</minor>',b'<minor>8</minor>'),(b'android-sdk-license',b'other-license'),(b'android-32',b'android-31')):
+   (self.im/'package.xml').write_bytes(self.XML.replace(old,new));self.assertRaises(i.p.Stop,i.verify_installed,self.sdk)
+ def test_missing_and_malformed_local_xml(self):
+  (self.im/'package.xml').unlink();self.assertRaises(i.p.Stop,i.verify_installed,self.sdk)
+  (self.im/'package.xml').write_bytes(b'<broken');self.assertRaises(i.p.Stop,i.verify_installed,self.sdk)
+ def test_exact_archive_member_and_wrong_raw(self):
+  z=self.sdk/'image.zip'
+  with zipfile.ZipFile(z,'w') as f:f.writestr(i.API32_SOURCE_MEMBER,self.RAW)
+  with z.open('rb') as f:i.verify_archive_source_member(f.fileno())
+  with zipfile.ZipFile(z,'w') as f:f.writestr(i.API32_SOURCE_MEMBER,self.RAW.replace(b'Pkg.Revision=4',b'Pkg.Revision=8'))
+  with z.open('rb') as f:self.assertRaises(i.p.Stop,i.verify_archive_source_member,f.fileno())
 if __name__=='__main__':unittest.main()
