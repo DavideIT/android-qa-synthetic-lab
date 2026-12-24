@@ -12,7 +12,7 @@ def review(count=3,total=6):
 def prompt(name='android-sdk-license',text=TEXT,index=1,total=3):return (f'\n{index}/{total}: License {name}:\n---------------------------------------\n{text}\n---------------------------------------\nAccept? (y/N): ').encode()
 class Tests(unittest.TestCase):
  def setUp(self):
-  self.p1=patch.object(a,'SHA1',S1);self.p2=patch.object(a,'SHA256',S2);self.p1.start();self.p2.start();self.addCleanup(self.p1.stop);self.addCleanup(self.p2.stop)
+  self.p1=patch.object(a,'SHA1',S1);self.p2=patch.object(a,'SHA256',S2);self.p3=patch.object(a,'LAYOUT_SHA256',hashlib.sha256(a.layout_normalized(TEXT).encode()).hexdigest());self.p1.start();self.p2.start();self.p3.start();self.addCleanup(self.p1.stop);self.addCleanup(self.p2.stop);self.addCleanup(self.p3.stop)
  def reviewed(self,count=3):
   p=a.Prompts();self.assertEqual(p.decision(review(count)),b'y\n');return p
  def test_target_exact_only(self):
@@ -47,4 +47,9 @@ class Tests(unittest.TestCase):
   p=self.reviewed();self.assertEqual(p.decision(prompt('other',index=1)),b'n\n');self.assertRaises(a.Stop,p.decision,prompt(index=1));self.assertFalse(p.accepted)
  def test_incomplete_sequence_not_success(self):
   p=self.reviewed();self.assertEqual(p.decision(prompt()),b'y\n');self.assertFalse(p.complete())
+ def test_layout_only_rewrap(self):
+  p=self.reviewed(1);self.assertEqual(p.decision(prompt(text='Synthetic  license\tfixture,\nnot real SDK terms.\nOnly synthetic test.',total=1)),b'y\n');self.assertTrue(p.complete())
+ def test_no_punctuation_case_word_or_unicode_change(self):
+  for mutation in (TEXT.replace('fixture,','fixture.'),TEXT.replace('Synthetic','synthetic'),TEXT.replace('not real','real not'),TEXT.replace('not real','real'),TEXT.replace('not real','not\u00a0real'),TEXT.replace('not real','not\u200breal'),TEXT.replace('not real','not\vreal'),TEXT.replace('not real','not\x1b[31m real')):
+   p=self.reviewed(1);self.assertRaises(a.Stop,p.decision,prompt(text=mutation,total=1));self.assertFalse(p.accepted)
 if __name__=='__main__':unittest.main()

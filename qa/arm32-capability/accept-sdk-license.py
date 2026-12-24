@@ -6,6 +6,8 @@ The caller must hold explicit user permission for this exact license and use.
 import hashlib,json,os,re,selectors,subprocess,sys,time,urllib.request,urllib.parse,xml.etree.ElementTree as ET
 from pathlib import Path
 LICENSE='android-sdk-license'; SHA1='efa68a6b3c661d18699d5c026771d5911cdc2f83'; SHA256='de5fa465e908e7f098e718082f013135b9a36ee706d032cf510f4f1153424b2a'
+# Exact word/character sequence; only ASCII layout whitespace may differ.
+LAYOUT_SHA256='1268aeee833b3a62463b58bd6df146b7835a0a94d8905511223ac415fe733f57'
 METADATA=(
  ('https://dl.google.com/android/repository/repository2-3.xml','emulator',(37,3,10),'emulator-linux_x64-16970787.zip',350068887,'5f7314368fc6c05c937f6991bb4106214dc389e7'),
  ('https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml','system-images;android-30;google_apis;x86_64',(16,),'x86_64-30_r16.zip',1438186618,'6ae21030eaadc041078444d3798e4b399f3e787d'))
@@ -18,6 +20,24 @@ class Stop(RuntimeError):pass
 
 def need(ok,msg):
  if not ok:raise Stop(msg)
+def layout_normalized(text):
+ # Only ASCII whitespace differences (e.g. console word wrapping) are allowed.
+ # No Unicode/punctuation/case normalization, no removal or reordering of words.
+ return re.sub(r'[ \t\r\n]+',' ',text).strip(' ')
+def prompt_text_matches(text):
+ raw=hashlib.sha256(text.encode()).hexdigest()
+ normalized=layout_normalized(text)
+ layout=hashlib.sha256(normalized.encode()).hexdigest()
+ if raw==SHA256 and layout==LAYOUT_SHA256:return True
+ if layout==LAYOUT_SHA256:
+  print('SDK_LICENSE_PROMPT_LAYOUT_ONLY_MATCH exact_words=true',flush=True)
+  return True
+ # Diagnostic hashes and lengths only, never raw terms or console content.
+ print(json.dumps({'license_prompt_raw_sha256':raw,'license_prompt_layout_sha256':layout,
+                   'license_prompt_utf8_bytes':len(text.encode()),'license_prompt_words':len(normalized.split(' ')),
+                   'expected_layout_sha256':LAYOUT_SHA256}),flush=True)
+ return False
+
 def read_sdk_meta(url):
  with urllib.request.urlopen(url,timeout=20) as r:
   need(urllib.parse.urlparse(r.geturl()).hostname=='dl.google.com','SDK_METADATA_UNEXPECTED_HOST')
@@ -28,7 +48,7 @@ def verify_metadata(doc,entry):
  lic=[x for x in root.findall('license') if x.get('id')==LICENSE]
  need(len(lic)==1 and lic[0].text is not None,'SDK_METADATA_LICENSE_MISSING')
  raw=lic[0].text
- need(hashlib.sha1(raw.encode()).hexdigest()==SHA1 and hashlib.sha256(raw.strip().encode()).hexdigest()==SHA256,'SDK_METADATA_LICENSE_DIGEST_MISMATCH')
+ need(hashlib.sha1(raw.encode()).hexdigest()==SHA1 and hashlib.sha256(raw.strip().encode()).hexdigest()==SHA256 and hashlib.sha256(layout_normalized(raw).encode()).hexdigest()==LAYOUT_SHA256,'SDK_METADATA_LICENSE_DIGEST_MISMATCH')
  matches=[]
  for x in root.findall('remotePackage'):
   if x.get('path')!=pkg:continue
@@ -63,7 +83,7 @@ class Prompts:
  def complete(self):return self.reviewed and self.accepted and self.seen==self.expected and self.declined==self.expected-1
  def decision(self,buf):
   # SDK Manager progress uses CR; normalize line endings only before parsing.
-  s=ANSI.sub('',buf.decode('utf-8','replace')).replace('\r\n','\n').replace('\r','\n')
+  s=buf.decode('utf-8','replace').replace('\r\n','\n').replace('\r','\n')
   review=REVIEW.search(s)
   if review:
    need(not self.reviewed and not self.accepted,'REPEATED_SDK_LICENSE_REVIEW')
@@ -79,9 +99,9 @@ class Prompts:
   self.seen=index
   if name!=LICENSE:self.declined+=1;return b'n\n'
   need(not self.accepted,'SDK_LICENSE_TARGET_REPEATED')
-  lines=s[h.end():m.start()].strip().splitlines();need(len(lines)>=3 and SEP.fullmatch(lines[0]) and SEP.fullmatch(lines[-1]),'SDK_LICENSE_TEXT_BOUNDARY_MISMATCH')
-  title='\n'.join(lines[1:-1]).strip()
-  need(hashlib.sha256(title.encode()).hexdigest()==SHA256,'SDK_LICENSE_PROMPT_DIGEST_MISMATCH')
+  lines=s[h.end():m.start()].strip(' \t\r\n').split('\n');need(len(lines)>=3 and SEP.fullmatch(lines[0]) and SEP.fullmatch(lines[-1]),'SDK_LICENSE_TEXT_BOUNDARY_MISMATCH')
+  title='\n'.join(lines[1:-1]).strip(' \t\r\n')
+  need(prompt_text_matches(title),'SDK_LICENSE_PROMPT_DIGEST_MISMATCH')
   self.accepted=True;return b'y\n'
 
 def interactive(sdk,manager,timeout=60):

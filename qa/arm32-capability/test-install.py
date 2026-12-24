@@ -4,7 +4,7 @@ spec=importlib.util.spec_from_file_location('i',pathlib.Path(__file__).with_name
 TEXT='Synthetic scoped package license.\n';SHA1=hashlib.sha1(TEXT.encode()).hexdigest();SHA256=hashlib.sha256(TEXT.strip().encode()).hexdigest()
 class Tests(unittest.TestCase):
  def setUp(self):
-  self.t=tempfile.TemporaryDirectory();self.addCleanup(self.t.cleanup);self.root=pathlib.Path(self.t.name);self.sdk=self.root/'sdk';self.temp=self.root/'temp';self.sdk.mkdir();self.temp.mkdir();self.p1=patch.object(i.p,'SHA1',SHA1);self.p2=patch.object(i.p,'SHA256',SHA256);self.p1.start();self.p2.start();self.addCleanup(self.p1.stop);self.addCleanup(self.p2.stop)
+  self.t=tempfile.TemporaryDirectory();self.addCleanup(self.t.cleanup);self.root=pathlib.Path(self.t.name);self.sdk=self.root/'sdk';self.temp=self.root/'temp';self.sdk.mkdir();self.temp.mkdir();self.p1=patch.object(i.p,'SHA1',SHA1);self.p2=patch.object(i.p,'SHA256',SHA256);self.p3=patch.object(i.p,'LAYOUT_SHA256',hashlib.sha256(i.p.layout_normalized(TEXT).encode()).hexdigest());self.p1.start();self.p2.start();self.p3.start();self.addCleanup(self.p1.stop);self.addCleanup(self.p2.stop);self.addCleanup(self.p3.stop)
  def mock(self,wrong=False,missing=False,other=False):
   data=b'archive synthetic!';pin={'package.zip':(len(data),hashlib.sha1(data).hexdigest())};path=self.temp/'package.zip';manager=self.root/'mock-sdkmanager'
   prompt='License '+('unrelated' if other else i.p.LICENSE)+':\n---------------------------------------\n'+TEXT+'\n---------------------------------------\nAccept? (y/N): '
@@ -47,4 +47,11 @@ class Tests(unittest.TestCase):
   self.assertEqual(i.PACKAGES,('emulator','system-images;android-30;google_apis;x86_64'))
   self.assertEqual(sum(v[0] for v in i.ARCHIVES.values()),1788255505)
   self.assertEqual(set(i.ARCHIVES),{'emulator-linux_x64-16970787.zip','x86_64-30_r16.zip'})
+ def test_scoped_layout_only(self):
+  m=i.Prompt();s=('License android-sdk-license:\n'+'-'*39+'\nSynthetic   scoped\npackage\tlicense.\n'+'-'*39+'\nAccept? (y/N): ').encode();self.assertEqual(m.decision(s),b'y\n');self.assertTrue(m.accepted)
+ def test_scoped_layout_adversarial(self):
+  for body in ('Synthetic scoped license.','Synthetic scoped package license!','Synthetic package scoped license.','Synthetic scoped package\u00a0license.','Synthetic scoped package\u200b license.','Synthetic scoped package license. extra','Synthetic scoped package\x1b[31m license.'):
+   m=i.Prompt();s=('License android-sdk-license:\n'+'-'*39+'\n'+body+'\n'+'-'*39+'\nAccept? (y/N): ').encode();self.assertRaisesRegex(i.p.Stop,'DIGEST_MISMATCH',m.decision,s);self.assertFalse(m.accepted)
+ def test_scoped_exact_id_even_rewrapped(self):
+  m=i.Prompt();s=('License android-sdk-preview-license:\n'+'-'*39+'\nSynthetic   scoped\npackage\tlicense.\n'+'-'*39+'\nAccept? (y/N): ').encode();self.assertRaisesRegex(i.p.Stop,'UNRELATED_PACKAGE_LICENSE',m.decision,s);self.assertFalse(m.accepted)
 if __name__=='__main__':unittest.main()

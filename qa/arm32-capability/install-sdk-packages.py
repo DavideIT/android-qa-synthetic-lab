@@ -27,12 +27,12 @@ def verify_dependencies(doc,entry):
 class Prompt:
  def __init__(self):self.accepted=False
  def decision(self,buf):
-  s=p.ANSI.sub('',buf.decode('utf-8','replace')).replace('\r\n','\n').replace('\r','\n');m=ACCEPT.search(s)
+  s=buf.decode('utf-8','replace').replace('\r\n','\n').replace('\r','\n');m=ACCEPT.search(s)
   if not m:return None
   headers=list(HEADER.finditer(s[:m.start()]));p.need(len(headers)==1,'PACKAGE_LICENSE_PROMPT_ID_AMBIGUOUS')
   h=headers[0];p.need(h.group(1)==p.LICENSE,'UNRELATED_PACKAGE_LICENSE_REFUSED');p.need(not self.accepted,'PACKAGE_LICENSE_REPEATED')
-  lines=s[h.end():m.start()].strip().splitlines();p.need(len(lines)>=3 and p.SEP.fullmatch(lines[0]) and p.SEP.fullmatch(lines[-1]),'PACKAGE_LICENSE_BOUNDARY_MISMATCH')
-  p.need(hashlib.sha256('\n'.join(lines[1:-1]).strip().encode()).hexdigest()==p.SHA256,'PACKAGE_LICENSE_PROMPT_DIGEST_MISMATCH')
+  lines=s[h.end():m.start()].strip(' \t\r\n').split('\n');p.need(len(lines)>=3 and p.SEP.fullmatch(lines[0]) and p.SEP.fullmatch(lines[-1]),'PACKAGE_LICENSE_BOUNDARY_MISMATCH')
+  p.need(p.prompt_text_matches('\n'.join(lines[1:-1]).strip(' \t\r\n')),'PACKAGE_LICENSE_PROMPT_DIGEST_MISMATCH')
   self.accepted=True;return b'y\n'
 
 class ArchiveWatch:
