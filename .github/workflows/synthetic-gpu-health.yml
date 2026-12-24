@@ -1,0 +1,39 @@
+name: Synthetic GPU health comparison (x64 host)
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: synthetic-gpu-health
+  cancel-in-progress: false
+jobs:
+  synthetic:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        mode: [swiftshader, swangle]
+    steps:
+      - name: Fetch standalone public synthetic fixture, no auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c credential.helper= fetch --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/qa/arm32-capability/' '/qa/arm64-capability/'
+          git -c credential.helper= checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Compare deterministic synthetic GPU geometry health
+        shell: bash
+        env:
+          SYNTHETIC_GPU_DIAGNOSTIC: '1'
+          SYNTHETIC_GPU_MODE: ${{ matrix.mode }}
+        run: bash qa/arm64-capability/run.sh

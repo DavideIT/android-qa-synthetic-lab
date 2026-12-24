@@ -1,0 +1,65 @@
+name: Synthetic two-task queue benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: Synthetic app ABI (x64 host native bridge)
+        required: true
+        type: choice
+        options: [arm32, arm64]
+        default: arm32
+      workers:
+        description: Number of standard isolated x64 workers (two identical cold tasks total)
+        required: true
+        type: choice
+        options: ['1', '2']
+        default: '2'
+permissions: {}
+concurrency:
+  group: synthetic-queue-benchmark
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        worker: ${{ fromJSON(inputs.workers == '1' && '[1]' || '[1,2]') }}
+    steps:
+      - name: Fetch only standalone public synthetic fixtures without auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c credential.helper= fetch --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/qa/arm32-capability/' '/qa/arm64-capability/'
+          git -c credential.helper= checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Execute identical cold synthetic QA task or tasks
+        shell: bash
+        env:
+          FIXTURE_ABI: ${{ inputs.abi }}
+          WORKER_COUNT: ${{ inputs.workers }}
+          WORKER_INDEX: ${{ matrix.worker }}
+        run: |
+          set -euo pipefail
+          case "$FIXTURE_ABI" in arm32|arm64) ;; *) exit 2;; esac
+          case "$WORKER_COUNT:$WORKER_INDEX" in 1:1) tasks=(1 2);; 2:1) tasks=(1);; 2:2) tasks=(2);; *) exit 2;; esac
+          printf 'QUEUE_BENCHMARK_START abi=%s workers=%s worker=%s at_epoch_s=%s\n' "$FIXTURE_ABI" "$WORKER_COUNT" "$WORKER_INDEX" "$(date +%s)"
+          for task in "${tasks[@]}"; do
+            start="$(date +%s)"
+            printf 'COLD_TASK_START task=%s at_epoch_s=%s\n' "$task" "$start"
+            bash "qa/$FIXTURE_ABI-capability/run.sh"
+            end="$(date +%s)"
+            printf 'COLD_TASK_END task=%s at_epoch_s=%s duration_s=%s pass=true\n' "$task" "$end" "$((end-start))"
+          done
+          printf 'QUEUE_BENCHMARK_COMPLETE abi=%s workers=%s worker=%s application_credit=0\n' "$FIXTURE_ABI" "$WORKER_COUNT" "$WORKER_INDEX"

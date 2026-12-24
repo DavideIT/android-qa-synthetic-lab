@@ -23,3 +23,22 @@ Offline test suite (requires Python and Pillow):
 ```sh
 (cd qa/arm32-capability && python3 -m unittest -v test-install test-accept-sdk-license test-verify-synthetic)
 ```
+
+## Additional optional probes
+
+- `Synthetic ARM64 app capability (x64 host)` builds an ELF64 AArch64-only JNI
+  fixture. It explicitly requires an x86_64 guest, a real arm64-v8a native
+  bridge ABI, primary APK ABI arm64-v8a, and a fresh exact ARM64 JNI token.
+  This is **ARM64 app compatibility on a translated x64 guest**, not native Arm-host
+  emulation. No fallback or dual-ABI package is permitted.
+- `Synthetic two-task queue benchmark` compares the same two independent cold
+  tasks at 1 worker (sequential) and 2 workers (parallel). Choose the same app ABI
+  for both independent manual dispatches. Use job timestamps, per-task durations,
+  and end-to-end wall time from the two runs; compare only if all four tasks pass.
+  Cold work count is held constant, no cache/artifact storage and no warm reuse.
+- `Synthetic GPU health comparison` optionally tests the same source GLES2 scene
+  with `swiftshader` and `swangle` in separate x64-host ARM64-app jobs, only when
+  each exact mode is advertised by the pinned emulator. It verifies source-defined
+  triangle geometry, depth, four pixel blocks and stable real PNG ROI hashes.
+  A missing mode or unsupported ARM64 bridge fails closed. This is a renderer
+  health probe, not optical equivalence for any other app.
