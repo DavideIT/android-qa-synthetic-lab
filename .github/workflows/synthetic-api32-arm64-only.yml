@@ -1,0 +1,31 @@
+name: Synthetic API32 ARM64-only capability
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: synthetic-api32-arm64-only-kvm
+  cancel-in-progress: false
+jobs:
+  synthetic:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fetch standalone public synthetic fixture, no auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c credential.helper= fetch --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/qa/api32-dual-abi/' '/qa/api32-arm64-only/'
+          git -c credential.helper= checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Verify native bridge capability with synthetic fixture only
+        shell: bash
+        run: bash qa/api32-arm64-only/run.sh
