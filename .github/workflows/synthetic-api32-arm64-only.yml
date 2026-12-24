@@ -1,4 +1,4 @@
-name: Synthetic API32 ARM64-only capability
+name: Synthetic API32 ARM64-only startup identity qualification V5
 on:
   workflow_dispatch:
 permissions: {}
@@ -7,7 +7,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   synthetic:
-    if: github.event.repository.private == false
+    if: github.repository == 'DavideIT/android-qa-synthetic-lab' && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -26,6 +26,9 @@ jobs:
           git sparse-checkout set --no-cone '/qa/api32-dual-abi/' '/qa/api32-arm64-only/'
           git -c credential.helper= checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Offline synthetic startup identity unit tests
+        shell: bash
+        run: python3 qa/api32-arm64-only/test_identity.py
       - name: Verify native bridge capability with synthetic fixture only
         shell: bash
         run: bash qa/api32-arm64-only/run.sh

@@ -24,7 +24,23 @@ BASE_KEYS=('boot_id','android_id','user','packages','all_packages','size','densi
 def same_clean(a,b):
  return not a['packages'] and not a['all_packages'] and not b['packages'] and not b['all_packages'] and all(a[k]==b[k] for k in BASE_KEYS)
 def baseline_diff(a,b):
- return {k:{'before_sha256':hashlib.sha256(a[k].encode()).hexdigest(),'after_sha256':hashlib.sha256(b[k].encode()).hexdigest(),'before_bytes':len(a[k].encode()),'after_bytes':len(b[k].encode())} for k in BASE_KEYS if a[k]!=b[k]}
+ # Public synthetic telemetry permits field names only, never raw IDs, hashes, byte lengths or settings.
+ return sorted(k for k in BASE_KEYS if a[k]!=b[k])
+IDENTITY_KEYS=('boot_id','android_id','user')
+IMMUTABLE_KEYS=IDENTITY_KEYS+('packages','all_packages','size','density')
+def identity_status(r):
+ pending=[];invalid=[]
+ for k,pattern in (('boot_id',r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'),('android_id',r'[a-f0-9]{16}'),('user',r'0')):
+  v=r[k]
+  if type(v) is str and re.fullmatch(pattern,v):continue
+  if type(v) is str and v in ('','null'):pending.append(k)
+  else:invalid.append(k)
+ return pending,invalid
+def startup_diagnostic(status,phase,attempt,pending=(),invalid=(),changed=()):
+ # Only predeclared field names and bounded status. No IDs, hashes or values.
+ need(status in ('waiting_identity','hard_rejected','observing','admitted','expired') and phase in ('preprofile','postprofile','postbaseline') and 1<=attempt<=12,'invalid diagnostic status')
+ for seq in (pending,invalid,changed):need(set(seq)<=set(BASE_KEYS),'invalid diagnostic field')
+ print('SYNTHETIC_API32_IDENTITY_STATUS '+json.dumps({'status':status,'phase':phase,'attempt':attempt,'pending_fields':list(pending),'invalid_fields':list(invalid),'changed_fields':list(changed)},sort_keys=True),flush=True)
 def stream_evidence(data,allow):
  text=data.decode('utf-8','replace')
  lines=[x.strip() for x in text.splitlines() if x.strip()]
@@ -63,13 +79,26 @@ class Real:
  def text(self,*a,**kw):return self.run(*a,**kw)[1]
  def gate(self):
   need({x for _,x in socket.if_nameindex()}=={'lo'},'loopback only');self.namespace_verified=True
+  devices=self.text('devices').splitlines();need(devices and devices[0]=='List of devices attached' and [tuple(l.split())for l in devices[1:]if l.strip()]==[(SERIAL,'device')] and self.text('get-serialno')==SERIAL and self.text('get-state')=='device','sole exact synthetic guest serial')
   need(self.text('shell','getprop','ro.build.version.sdk')=='32' and self.text('shell','getprop','ro.product.cpu.abi')=='x86_64' and self.text('shell','getprop','sys.boot_completed')=='1','API32/x64 boot gate')
   need(self.text('shell','getprop','ro.dalvik.vm.native.bridge') not in ('','0'),'native bridge absent')
   return {'namespace_loopback':True,'api':32,'primary_abi':'x86_64','bridge':True,'abilist64':self.text('shell','getprop','ro.product.cpu.abilist64').split(','),'abilist32':[x for x in self.text('shell','getprop','ro.product.cpu.abilist32').split(',') if x]}
- def baseline(self):
-  q={'boot_id':('cat','/proc/sys/kernel/random/boot_id'),'android_id':('settings','--user','0','get','secure','android_id'),'user':('am','get-current-user'),'packages':('pm','list','packages','-3'),'all_packages':('pm','list','packages','-3','-u'),'size':('wm','size'),'density':('wm','density'),'config':('am','get-config'),'rotation':('settings','--user','0','get','system','user_rotation'),'auto_rotation':('settings','--user','0','get','system','accelerometer_rotation'),'font_scale':('settings','get','system','font_scale')}
-  r={k:self.text('shell',*v) for k,v in q.items()};need(re.fullmatch('[a-f0-9-]{36}',r['boot_id']) and re.fullmatch('[a-f0-9]{16}',r['android_id']) and r['user']=='0','guest identity')
-  need(r['size'].splitlines()[-1].split(':')[-1].strip()=='720x1280' and r['density'].splitlines()[-1].split(':')[-1].strip()=='320','exact view')
+ def sample_baseline(self,phase="preprofile"):
+  self.gate()
+  q={'boot_id':('cat','/proc/sys/kernel/random/boot_id'),'android_id':('settings','--user','0','get','secure','android_id'),'user':('am','get-current-user'),'packages':('pm','list','packages','-3','--user','0'),'all_packages':('pm','list','packages','-3','-u','--user','0'),'size':('wm','size'),'density':('wm','density'),'config':('am','get-config'),'rotation':('settings','--user','0','get','system','user_rotation'),'auto_rotation':('settings','--user','0','get','system','accelerometer_rotation'),'font_scale':('settings','--user','0','get','system','font_scale')}
+  r={k:self.text('shell',*v) for k,v in q.items()}
+  need(r['size'].splitlines() and r['density'].splitlines() and r['size'].splitlines()[-1].split(':')[-1].strip()=='720x1280' and r['density'].splitlines()[-1].split(':')[-1].strip()=='320','exact view')
+  need(not package_lines(r['packages']) and not package_lines(r['all_packages']),'initial or postcase synthetic guest package residue')
+  self.gate() # Closing namespace and exact boot/serial authority.
+  end={k:self.text('shell',*q[k]) for k in IDENTITY_KEYS};pending,invalid=identity_status(r);close_pending,close_invalid=identity_status(end)
+  drift=[k for k in IDENTITY_KEYS if k not in pending and k not in invalid and end[k]!=r[k]]
+  if invalid or close_invalid or drift:
+   startup_diagnostic('hard_rejected',phase,1,pending=sorted(set(pending+close_pending)),invalid=sorted(set(invalid+close_invalid)),changed=drift);raise RuntimeError('synthetic identity changed within sample')
+  need(not self.text('shell',*q['packages']) and not self.text('shell',*q['all_packages']),'synthetic guest package residue after sample')
+  return r
+ def baseline(self,phase='postbaseline'):
+  r=self.sample_baseline(phase);pending,invalid=identity_status(r)
+  if pending or invalid:startup_diagnostic('hard_rejected',phase,1,pending,invalid);raise RuntimeError('guest identity invalid after baseline')
   return r
  def establish_profile(self,settled):
   need(self.namespace_verified and not self.profile_written,'synthetic profile write scope/one-shot')
@@ -173,24 +202,36 @@ class Real:
 def validate_locked_clean(b):
  need(same_clean(b,b),'initial guest became dirty')
  need(b['rotation']=='0' and b['auto_rotation']=='0','synthetic rotation lock changed after one-shot initialization')
-def freeze_baseline(backend,clock=None,sleep=None,locked=True):
+def freeze_baseline(backend,clock=None,sleep=None,locked=True,expected_identity=None):
  clock=clock or time.monotonic;sleep=sleep or time.sleep
- def validate(b):
-  if locked:validate_locked_clean(b)
-  else:need(same_clean(b,b),'initial guest became dirty')
- base=backend.baseline();validate(base);identity0={k:base[k] for k in ('boot_id','android_id','user','packages','all_packages','size','density')}
- first=clock();streak=1;polls=1
- for _ in range(11):
-  sleep(2.5);n=backend.baseline();now=clock();polls+=1;validate(n)
-  need(all(n[k]==v for k,v in identity0.items()),'immutable guest identity changed before baseline freeze')
-  if same_clean(base,n):
-   streak+=1
-   if streak>=3 and now-first>=5.0:return n,{'full_reads':polls,'consecutive_equal_reads':streak,'stable_span_seconds':round(now-first,3),'interval_seconds':2.5,'exact_full_baseline_frozen':locked,'initial_configuration_settled':not locked}
+ phase='postprofile' if locked else 'preprofile';base=None;streak=0;first=clock();deadline=first+35;identity0=dict(expected_identity or {})
+ for attempt in range(1,13):
+  need(clock()<deadline,'synthetic identity stabilization time exceeded')
+  # Only the preprofile warmup can see exact missing sentinels. Postprofile calls are strict.
+  r=backend.sample_baseline() if not locked else backend.baseline('postprofile');now=clock();need(now<=deadline,'synthetic identity stabilization time exceeded')
+  pending,invalid=identity_status(r)
+  hard_drift=[k for k,v in identity0.items() if r[k]!=v]
+  # Pin each first valid identity independently, even while another field is pending.
+  if invalid or hard_drift or (locked and pending):
+   startup_diagnostic('hard_rejected',phase,attempt,pending,invalid,hard_drift);raise RuntimeError('immutable synthetic identity rejected')
+  for k in IMMUTABLE_KEYS:
+   if k not in pending:identity0.setdefault(k,r[k])
+  need(same_clean(r,r),'initial guest became dirty')
+  if pending:
+   startup_diagnostic('waiting_identity',phase,attempt,pending);streak=0;base=None
   else:
-   print('SYNTHETIC_API32_BOOT_BASELINE_CHANGE '+json.dumps(baseline_diff(base,n),sort_keys=True),flush=True);base=n;first=now;streak=1
+   if locked:validate_locked_clean(r)
+   changed=[] if base is None else baseline_diff(base,r)
+   if base is None or changed:base=r;first=now;streak=1
+   else:streak+=1
+   status='admitted' if streak>=3 and now-first>=5 else 'observing';startup_diagnostic(status,phase,attempt,changed=changed)
+   if status=='admitted':
+    return r,{'full_reads':attempt,'consecutive_equal_reads':streak,'stable_span_seconds':round(now-first,3),'interval_seconds':2.5,'exact_full_baseline_frozen':locked,'initial_configuration_settled':not locked}
+  if attempt<12:sleep(2.5)
+ startup_diagnostic('expired',phase,12)
  raise RuntimeError('initial full guest baseline never stabilized across three reads/5 seconds')
 def execute(backend):
- host=backend.gate();settled,initial=freeze_baseline(backend,locked=False);profile=backend.establish_profile(settled);base,stability=freeze_baseline(backend)
+ host=backend.gate();settled,initial=freeze_baseline(backend,locked=False);profile=backend.establish_profile(settled);base,stability=freeze_baseline(backend,expected_identity={k:settled[k] for k in IMMUTABLE_KEYS})
  print('SYNTHETIC_API32_PROFILE_FROZEN '+json.dumps({'initial_configuration':initial,'profile':profile,'stability':stability},sort_keys=True),flush=True)
  result=backend.one(ARM64,base,host)
  try:
