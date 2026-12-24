@@ -1,13 +1,13 @@
-name: Synthetic ARM32 capability only
+name: Synthetic ARMv7 GLES3 ASTC fallback capability only
 on:
   workflow_dispatch:
 permissions: {}
 concurrency:
-  group: synthetic-arm32-kvm
+  group: synthetic-armv7-gles3-astc-kvm
   cancel-in-progress: false
 jobs:
   synthetic:
-    if: github.event.repository.private == false
+    if: github.repository == 'DavideIT/android-qa-synthetic-lab' && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -23,9 +23,10 @@ jobs:
           git config remote.origin.partialclonefilter blob:none
           git -c credential.helper= fetch --depth=1 --filter=blob:none origin "$GITHUB_SHA"
           git sparse-checkout init --no-cone
-          git sparse-checkout set --no-cone '/qa/arm32-capability/'
+          git sparse-checkout set --no-cone '/qa/armv7-gles3-astc/'
           git -c credential.helper= checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_RUN_ATTEMPT" = 1
       - name: Verify native bridge capability with synthetic fixture only
         shell: bash
-        run: bash qa/arm32-capability/run.sh
+        run: bash qa/armv7-gles3-astc/run.sh
