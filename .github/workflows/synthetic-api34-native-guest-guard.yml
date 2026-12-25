@@ -1,0 +1,56 @@
+name: Synthetic native ARM64 API34 guest isolation readback only
+on:
+  push:
+    branches:
+      - 'qa/api34-native-guest-guard-once-20261225'
+permissions: {}
+concurrency:
+  group: synthetic-api34-native-guest-guard-once-20261225
+  cancel-in-progress: false
+jobs:
+  boot:
+    if: >-
+      github.repository == 'DavideIT/android-qa-synthetic-lab' &&
+      github.repository_id == '1509988974' &&
+      github.event.repository.id == 1509988974 &&
+      github.event.repository.private == false &&
+      github.actor == 'DavideIT' &&
+      github.actor_id == '19571992' &&
+      github.triggering_actor == 'DavideIT' &&
+      github.event.sender.login == 'DavideIT' &&
+      github.event.sender.id == 19571992 &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/qa/api34-native-guest-guard-once-20261225' &&
+      github.event.ref == github.ref &&
+      github.event.before == '5f6b6490f2272e4dd2665247c67a35b77daecf55' &&
+      github.event.after == github.sha &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - name: Fetch only standalone public generic probe without auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = DavideIT/android-qa-synthetic-lab
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c credential.helper= fetch --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/qa/api34-native-guest-guard/'
+          git -c credential.helper= checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git cat-file -p HEAD | sed -n 's/^parent //p')" = '5f6b6490f2272e4dd2665247c67a35b77daecf55'
+          test "$GITHUB_RUN_ATTEMPT" = 1
+      - name: Prove generic native guest isolation and readback only
+        shell: bash
+        run: |
+          python3 -I qa/api34-native-guest-guard/test_validate.py
+          python3 -I qa/api34-native-guest-guard/test_native_guard.py
+          bash qa/api34-native-guest-guard/run.sh
