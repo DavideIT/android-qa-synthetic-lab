@@ -23,8 +23,8 @@ public final class MainActivity extends Activity {
             int result = runProbe();
             if (result != 0x47513731) throw new IllegalStateException("unexpected native code");
             int absent=vulkanAbsence();
-            if(absent<1||absent>3)throw new IllegalStateException("Vulkan absence not proven: "+absent);
-            Log.i("SyntheticArm32Probe", "ARM32_VULKAN_ABSENCE_PROVEN code="+absent);
+            if(!((absent>=1&&absent<=3)||(absent>=-5&&absent<=-1)))throw new IllegalStateException("Unknown Vulkan probe code");
+            Log.i("SyntheticArm32Probe", "ARM32_VULKAN_PROBE code="+absent);
             text.setText("SYNTHETIC ARM32 JNI OK");
             Log.i("SyntheticArm32Probe", "ARM32_JNI_OK token=47513731");
         } catch (Throwable ex) {

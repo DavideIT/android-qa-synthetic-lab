@@ -59,18 +59,22 @@ def path_status(proc):
  if proc.returncode==1 and not out and not err:return 'absent'
  if proc.returncode==0 and not err and re.fullmatch(r'package:/data/app/[A-Za-z0-9_+=./~-]+/base\.apk',out):return 'present'
  return 'unknown'
-def feature_guard(text):
+def feature_inventory(text):
  features=text.splitlines()
  need(features and len(set(features))==len(features) and all(re.fullmatch(r'feature:[A-Za-z0-9._:=+-]+',x) for x in features),'malformed feature inventory')
- need(not any('vulkan' in x.lower() for x in features),'Vulkan still advertised')
+ vulkan=[x for x in features if 'vulkan' in x.lower()]
  versions=[x for x in features if x.startswith('feature:reqGlEsVersion=')]
  need(len(versions)==1 and re.fullmatch(r'feature:reqGlEsVersion=0x[0-9a-fA-F]+',versions[0]) and int(versions[0].split('=')[1],16)>=0x30000,'GLES3 not advertised')
- return True
-def summary(row,clean):
- return {'schema':'synthetic-api30-armv7-gles3-astc-v1','sdk_api':30,'gpu_mode':MODE,'vulkan_profile_disabled':True,'arm32':row,'passed':row.get('passed') is True and row.get('native_jni') is True and row.get('native_vulkan_absence_code') in (1,2,3) and row.get('synthetic_ui') is True and row.get('synthetic_gpu') is True and clean,'strict_clean_after':clean,'one_boot':True,'application_credit':0,'raw_game_assets':False}
+ return {'vulkan_features_absent':not vulkan,'vulkan_feature_count':len(vulkan),'gles3_advertised':True}
+def feature_guard(text):
+ r=feature_inventory(text);need(r['vulkan_features_absent'],'Vulkan still advertised');return True
+def summary(row,clean,host):
+ capability=bool(row.get('capability_checks_passed') is True and row.get('native_jni') is True and row.get('synthetic_ui') is True and row.get('synthetic_gpu') is True and clean)
+ fallback=bool(capability and host.get('vulkan_features_absent') is True and row.get('native_vulkan_absence_code') in (1,2,3))
+ return {'schema':'synthetic-api30-armv7-gles3-astc-v2','sdk_api':30,'gpu_mode':MODE,'vulkan_profile_disabled':fallback,'arm32':row,'passed':fallback,'gles3_astc_capability_pass':capability,'fallback_admission_pass':fallback,'strict_clean_after':clean,'one_boot':True,'application_credit':0,'raw_game_assets':False}
 class Real:
  def __init__(self,tmp,adb):
-  self.tmp=tmp;self.adb=adb;self.deadline=time.monotonic()+540;self.namespace_verified=False;self.profile_written=False
+  self.tmp=tmp;self.adb=adb;self.deadline=time.monotonic()+540;self.namespace_verified=False;self.profile_written=False;self.feature_status=None
  def proc(self,*a,timeout=12):
   remain=self.deadline-time.monotonic();need(remain>1,'proof time exhausted')
   p=subprocess.run([str(self.adb),'-s',SERIAL,*map(str,a)],capture_output=True,timeout=min(timeout,remain))
@@ -90,8 +94,11 @@ class Real:
   devices=self.text('devices').splitlines();need(devices and devices[0]=='List of devices attached' and [tuple(l.split())for l in devices[1:]if l.strip()]==[(SERIAL,'device')] and self.text('get-serialno')==SERIAL and self.text('get-state')=='device','sole exact synthetic guest serial')
   need(self.text('shell','getprop','ro.build.version.sdk')=='30' and self.text('shell','getprop','ro.product.cpu.abi')=='x86_64' and self.text('shell','getprop','sys.boot_completed')=='1','API30/x64 boot gate')
   need(self.text('shell','getprop','ro.dalvik.vm.native.bridge') not in ('','0'),'native bridge absent')
-  feature_guard(self.text('shell','pm','list','features'))
-  return {'vulkan_features_absent':True,'gles3_advertised':True,'namespace_loopback':True,'api':30,'primary_abi':'x86_64','bridge':True,'abilist64':self.text('shell','getprop','ro.product.cpu.abilist64').split(','),'abilist32':[x for x in self.text('shell','getprop','ro.product.cpu.abilist32').split(',') if x]}
+  features=feature_inventory(self.text('shell','pm','list','features'))
+  if self.feature_status is None:
+   self.feature_status=features;print('SYNTHETIC_API30_PM_FEATURES '+json.dumps(features,sort_keys=True),flush=True)
+  need(self.feature_status==features,'synthetic PM feature summary drift')
+  return {**features,'namespace_loopback':True,'api':30,'primary_abi':'x86_64','bridge':True,'abilist64':self.text('shell','getprop','ro.product.cpu.abilist64').split(','),'abilist32':[x for x in self.text('shell','getprop','ro.product.cpu.abilist32').split(',') if x]}
  def sample_baseline(self,phase="preprofile"):
   self.gate()
   q={'boot_id':('cat','/proc/sys/kernel/random/boot_id'),'android_id':('settings','--user','0','get','secure','android_id'),'user':('am','get-current-user'),'packages':('pm','list','packages','-3','--user','0'),'all_packages':('pm','list','packages','-3','-u','--user','0'),'size':('wm','size'),'density':('wm','density'),'config':('am','get-config'),'rotation':('settings','--user','0','get','system','user_rotation'),'auto_rotation':('settings','--user','0','get','system','accelerometer_rotation'),'font_scale':('settings','--user','0','get','system','font_scale')}
@@ -181,7 +188,7 @@ class Real:
  def one(self,c,base,host):
   root=self.tmp/'evidence'/c.name;root.mkdir(mode=0o700)
   f=self.tmp/'probe'/'arm32-probe.apk'
-  result={'case':c.name,'abi':c.abi,'passed':False,'native_jni':False,'synthetic_ui':False,'synthetic_gpu':False,'cleanup':False,'application_credit':0}
+  result={'case':c.name,'abi':c.abi,'passed':False,'capability_checks_passed':False,'native_jni':False,'synthetic_ui':False,'synthetic_gpu':False,'cleanup':False,'application_credit':0}
   start=time.monotonic()
   try:
    before=self.baseline();result['pre_case_changed_fields']=baseline_diff(base,before);need(same_clean(base,before),'pre-case cleanliness identity mismatch')
@@ -190,7 +197,7 @@ class Real:
     result['reason']='ABI_NOT_ADVERTISED_BY_API30';return result
    result['installed_sha256']=self.install(c,f,result['local_fixture']['apk_sha256'],result);result['forced_primary_abi']=c.abi
    self.text('logcat','-c');self.launch(c,'.MainActivity');pid,attempts=self.wait_marker(c,c.tag,c.ok,c.bad);need(self.focus(c,'MainActivity'),'JNI UI focus')
-   native_log=self.text('logcat','-d','--pid='+pid,'-s',c.tag+':I','*:S');codes=re.findall(r'ARM32_VULKAN_ABSENCE_PROVEN code=([123])(?:\s|$)',native_log);need(len(codes)==1,'native Vulkan absence not proven');result['native_vulkan_absence_code']=int(codes[0])
+   native_log=self.text('logcat','-d','--pid='+pid,'-s',c.tag+':I','*:S');codes=re.findall(r'ARM32_VULKAN_PROBE code=(-[1-5]|[123])(?:\s|$)',native_log);need(len(codes)==1,'native Vulkan diagnostic missing or contradictory');result['native_vulkan_probe_code']=int(codes[0]);result['native_vulkan_absence_code']=int(codes[0]) if int(codes[0]) in (1,2,3) else None
    result['native_jni']=True;result['jni_token']=c.ok.split('=')[-1];result['jni_read_polls']=attempts
    self.text('shell','uiautomator','dump','/data/local/tmp/synthetic_probe.xml',timeout=15);xml=self.run('exec-out','cat','/data/local/tmp/synthetic_probe.xml',raw=True)[1];(root/'probe.xml').write_bytes(xml);self.text('shell','rm','/data/local/tmp/synthetic_probe.xml')
    self.capture(c,root/'A.png',pid,'MainActivity');time.sleep(.3);self.capture(c,root/'B.png',pid,'MainActivity')
@@ -199,7 +206,8 @@ class Real:
    time.sleep(1);self.capture(c,root/'gpu-A.png',pid,'GpuHealthActivity');time.sleep(.3);self.capture(c,root/'gpu-B.png',pid,'GpuHealthActivity')
    result['gpu_evidence']=verify_gpu.verify(root,MODE);result['gpu_read_polls']=attempts;result['synthetic_gpu']=True
    need(c.pkg not in self.text('logcat','-d','-b','crash'),'fixture crash observed')
-   result['passed']=True
+   result['capability_checks_passed']=True
+   result['passed']=host.get('vulkan_features_absent') is True and result['native_vulkan_absence_code'] in (1,2,3)
   except Exception as e:result['reason']=str(e)[:200] if isinstance(e,RuntimeError) else type(e).__name__
   finally:
    try:
@@ -207,7 +215,7 @@ class Real:
     self.text('shell','rm','-f','/data/local/tmp/synthetic_probe.xml',check=False)
     package_clean=self.cleanup(c,result);after=self.baseline();result['baseline_changed_fields']=baseline_diff(base,after);result['cleanup']=package_clean and same_clean(base,after)
    except Exception as e:result['cleanup']=False;result['cleanup_reason']=str(e)[:200] if isinstance(e,RuntimeError) else type(e).__name__
-   if not result['cleanup']:result['passed']=False
+   if not result['cleanup']:result['passed']=False;result['capability_checks_passed']=False
    result['seconds']=round(time.monotonic()-start,3)
   return result
 def validate_locked_clean(b):
@@ -249,9 +257,9 @@ def execute(backend):
   after=backend.baseline();clean=result['cleanup'] and same_clean(base,after);result['post_case_baseline_changed_fields']=baseline_diff(base,after)
  except Exception:clean=False
  result['post_case_clean_recheck']=clean
- if not clean:result['passed']=False
+ if not clean:result['passed']=False;result['capability_checks_passed']=False
  print('SYNTHETIC_API30_ARMV7_GLES3_ASTC_RESULT '+json.dumps(result,sort_keys=True),flush=True)
- receipt=summary(result,clean);receipt['host']=host;receipt['initial_configuration']=initial;receipt['profile']=profile;receipt['baseline_stability']=stability;return receipt
+ receipt=summary(result,clean,host);receipt['host']=host;receipt['initial_configuration']=initial;receipt['profile']=profile;receipt['baseline_stability']=stability;return receipt
 def main():
  a=argparse.ArgumentParser();a.add_argument('tmp',type=pathlib.Path);a.add_argument('adb',type=pathlib.Path);x=a.parse_args();r=execute(Real(x.tmp,x.adb));print('SYNTHETIC_API30_ARMV7_GLES3_ASTC_ONLY_RESULT '+json.dumps(r,sort_keys=True),flush=True)
  raise SystemExit(0 if r['passed'] else 2)
