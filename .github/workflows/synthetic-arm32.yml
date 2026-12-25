@@ -1,13 +1,33 @@
 name: Synthetic ARMv7 GLES3 ASTC fallback capability only
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - 'qa/api30-armv7-gles3-astc-v2-once-20261225'
 permissions: {}
 concurrency:
-  group: synthetic-armv7-gles3-astc-kvm
+  group: synthetic-armv7-gles3-astc-v2-once-20261225
   cancel-in-progress: false
 jobs:
   synthetic:
-    if: github.repository == 'DavideIT/android-qa-synthetic-lab' && github.event.repository.private == false
+    if: >-
+      github.repository == 'DavideIT/android-qa-synthetic-lab' &&
+      github.repository_id == '1509988974' &&
+      github.event.repository.id == 1509988974 &&
+      github.event.repository.private == false &&
+      github.actor == 'DavideIT' &&
+      github.actor_id == '19571992' &&
+      github.triggering_actor == 'DavideIT' &&
+      github.event.sender.login == 'DavideIT' &&
+      github.event.sender.id == 19571992 &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/qa/api30-armv7-gles3-astc-v2-once-20261225' &&
+      github.event.ref == github.ref &&
+      github.event.before == '9daa571df6be35a2d39ea57ffeb6c3b83e6bb1a2' &&
+      github.event.after == github.sha &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -27,6 +47,7 @@ jobs:
           git -c credential.helper= checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(git cat-file -p HEAD | sed -n 's/^parent //p')" = '9daa571df6be35a2d39ea57ffeb6c3b83e6bb1a2'
       - name: Verify native bridge capability with synthetic fixture only
         shell: bash
         run: bash qa/armv7-gles3-astc/run.sh

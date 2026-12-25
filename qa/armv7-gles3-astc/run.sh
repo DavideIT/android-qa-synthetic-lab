@@ -4,14 +4,29 @@ set -euo pipefail
 umask 077
 here="$(cd "$(dirname "$0")" && pwd)"
 test "${GITHUB_ACTIONS:-}" = true
-test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+test "${GITHUB_EVENT_NAME:-}" = push
+test "${GITHUB_REPOSITORY:-}" = DavideIT/android-qa-synthetic-lab
+test "${GITHUB_REPOSITORY_ID:-}" = 1509988974
+test "${GITHUB_ACTOR:-}" = DavideIT
+test "${GITHUB_ACTOR_ID:-}" = 19571992
+test "${GITHUB_TRIGGERING_ACTOR:-}" = DavideIT
+test "${GITHUB_REF:-}" = 'refs/heads/qa/api30-armv7-gles3-astc-v2-once-20261225'
+test "${GITHUB_RUN_ATTEMPT:-}" = 1
+[[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${RUNNER_ARCH:-}" = X64
 test "${RUNNER_OS:-}" = Linux
 test "$(uname -m)" = x86_64
-python - <<'PY'
+python -I - <<'PY'
 import os,json
-assert json.load(open(os.environ['GITHUB_EVENT_PATH']))['repository']['private'] is False
+e=json.load(open(os.environ['GITHUB_EVENT_PATH']))
+r=e['repository'];sender=e['sender']
+assert type(r['id']) is int and r['id']==1509988974 and r['full_name']=='DavideIT/android-qa-synthetic-lab' and r['private'] is False
+assert sender['login']=='DavideIT' and type(sender['id']) is int and sender['id']==19571992
+assert e['ref']==os.environ['GITHUB_REF'] and e['before']=='9daa571df6be35a2d39ea57ffeb6c3b83e6bb1a2' and e['after']==os.environ['GITHUB_SHA']
+assert e['created'] is False and e['deleted'] is False and e['forced'] is False
+
 PY
 test -c /dev/kvm || { echo "STOP_KVM_DEVICE_ABSENT"; exit 2; }
 sdk="${ANDROID_HOME:?existing SDK required}"
